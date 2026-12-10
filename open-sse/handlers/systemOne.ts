@@ -20,7 +20,10 @@ import { errorResponse, sanitizeErrorMessage } from "../utils/error.ts";
 import { attachOmniRouteMetaHeaders } from "@/domain/omnirouteResponseMeta";
 import { generateRequestId } from "@/shared/utils/requestId";
 import { saveCallLog } from "@/lib/usageDb";
-import type { SystemOneTarget } from "../config/systemOneRegistry.ts";
+import {
+  nativeSystemOnePricing,
+  type SystemOneTarget,
+} from "../config/systemOneRegistry.ts";
 import {
   buildCloudflareDecisionRequest,
   cloudflareErrorMessage,
@@ -360,6 +363,8 @@ interface DecisionOutcome {
   usage: SystemOneUpstreamResponse["usage"];
   answeredModel: string;
   upstreamError: string | undefined;
+  /** Upstream `Retry-After` header (seconds or HTTP-date), preserved on errors. */
+  retryAfter: string | null;
 }
 
 /** Read, normalize and sanitize an upstream decisions response. */
@@ -396,6 +401,7 @@ async function readDecisionResponse(
     usage: ok ? parsed?.usage : undefined,
     answeredModel,
     upstreamError: rawError ? safeErrorText(rawError, options) : undefined,
+    retryAfter: res.headers.get("retry-after"),
   };
 }
 
@@ -418,12 +424,32 @@ async function recordDecisionUsage(
   });
 }
 
+/**
+ * Published-rate cost estimate (USD) for backends whose response carries no
+ * `usage.cost` (CommandCode Provider API). Returns null when the backend has
+ * no published rate, so upstream-reported costs always win.
+ */
+function estimatedDecisionCostUsd(
+  target: SystemOneTarget,
+  usage: SystemOneUpstreamResponse["usage"]
+): number | null {
+  const pricing = nativeSystemOnePricing(target.provider, target.upstreamModel);
+  if (!pricing) return null;
+  const input = usage?.input_tokens ?? 0;
+  const output = usage?.output_tokens ?? 0;
+  return (input * pricing.input + output * pricing.output) / 1_000_000;
+}
+
 export async function handleSystemOneProxy(options: SystemOneProxyOptions): Promise<Response> {
   const startTime = Date.now();
   const provider = options.target.provider;
   const token = options.credentials?.apiKey || options.credentials?.accessToken;
 
-  if (!token && options.target.backend !== "ollama-local") {
+  // ollama-local and the keyless OpenCode Free gateway need no credential; every
+  // other backend requires the provider connection's key.
+  const keyless =
+    options.target.backend === "ollama-local" || options.target.backend === "opencode-systemone";
+  if (!token && !keyless) {
     return errorResponse(401, `No active credentials for provider: ${provider}`);
   }
 
@@ -440,27 +466,48 @@ export async function handleSystemOneProxy(options: SystemOneProxyOptions): Prom
       request.body = routing.body;
     }
     const res = await postDecision(options, request, token);
-    const { status, ok, parsed, text, usage, answeredModel, upstreamError } =
+    const { status, ok, parsed, text, usage, answeredModel, upstreamError, retryAfter } =
       await readDecisionResponse(options, res);
+
+    // Backends that omit usage.cost (CommandCode) get the published-rate
+    // estimate so the call log, meta headers and usage record carry a cost.
+    let effectiveParsed = parsed;
+    let effectiveUsage = usage;
+    if (ok && parsed && typeof parsed.usage?.cost !== "number") {
+      const estimated = estimatedDecisionCostUsd(options.target, parsed.usage);
+      if (estimated !== null) {
+        effectiveUsage = { ...parsed.usage, cost: estimated };
+        effectiveParsed = { ...parsed, usage: effectiveUsage };
+      }
+    }
 
     logDecisionCall(options, {
       status,
       ok,
       model: answeredModel,
-      usage,
+      usage: effectiveUsage,
       error: upstreamError || safeErrorText(text, options).slice(0, 500),
       startTime,
     });
 
     if (!ok) {
-      return errorResponse(status, upstreamError || `Provider returned HTTP ${status}`);
+      // Keep the upstream retry hint structured (body + header) so direct
+      // callers and the combo attempt loop can both honor it.
+      const retrySeconds = retryAfter ? Number(retryAfter) : NaN;
+      return errorResponse(
+        status,
+        upstreamError || `Provider returned HTTP ${status}`,
+        retryAfter
+          ? { retryAfter: Number.isFinite(retrySeconds) && retrySeconds > 0 ? retrySeconds : retryAfter }
+          : undefined
+      );
     }
 
-    await recordDecisionUsage(options, answeredModel, usage, startTime);
-    return buildSuccessResponse(parsed, {
+    await recordDecisionUsage(options, answeredModel, effectiveUsage, startTime);
+    return buildSuccessResponse(effectiveParsed, {
       provider,
       model: answeredModel,
-      cost: usage?.cost,
+      cost: effectiveUsage?.cost,
       startTime,
     });
   } catch (err) {

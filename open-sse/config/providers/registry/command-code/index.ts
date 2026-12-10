@@ -33,6 +33,20 @@ export const command_codeProvider: RegistryEntry = {
   authPrefix: "Bearer ",
   defaultContextLength: 200000,
   models: [
+    // Jev decisions via the CommandCode Provider API (DBolt fork): served by
+    // POST /v1/systemone, never chat completions. See systemOneRegistry.
+    {
+      id: "typesafe/jev",
+      name: "Jev (CommandCode)",
+      targetFormat: "systemone",
+      contextLength: 32000,
+    },
+    {
+      id: "typesafe/jev-1.14.0",
+      name: "Jev 1.14.0 (CommandCode)",
+      targetFormat: "systemone",
+      contextLength: 32000,
+    },
     {
       id: "claude-opus-4-7",
       name: "Claude Opus 4.7 (CC)",

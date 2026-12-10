@@ -34,6 +34,11 @@ import {
   SUBQ_SYSTEMONE_PROVIDER_ID,
 } from "@omniroute/open-sse/config/providers/registry/subq/index.ts";
 import {
+  COMMAND_CODE_SYSTEMONE_PROVIDER_ID,
+  OPENCODE_SYSTEMONE_MODEL,
+  OPENCODE_SYSTEMONE_PROVIDER_ID,
+} from "@omniroute/open-sse/config/systemOneRegistry.ts";
+import {
   getRegistryModelThinkingEfforts,
   getRegistryThinkingEfforts,
   providerUsesAuthoritativeLiveCatalog,
@@ -2023,6 +2028,52 @@ async function prepareCatalogBuild(
       api_format: "systemone",
       supported_endpoints: ["decisions"],
     });
+  }
+
+  // DBolt fork static System One rows. The free OpenCode gateway is keyless
+  // (noauth fast-path in providerSupportsModel; no connection is required),
+  // and CommandCode's pinned Jev releases ride the provider's normal
+  // connection. Both are decisions-only and never join chat pickers.
+  const { id: freeJevModel, name: freeJevModelName } = OPENCODE_SYSTEMONE_MODEL;
+  const freeJevProvider = OPENCODE_SYSTEMONE_PROVIDER_ID;
+  if (
+    providerSupportsModel(freeJevProvider, freeJevModel) &&
+    !isModelHiddenBulk(freeJevProvider, freeJevModel, null, "decisions") &&
+    !shouldHidePaid(freeJevProvider, freeJevModel) &&
+    !shouldHideByExposure(freeJevProvider, freeJevModel)
+  ) {
+    models.push({
+      id: `${freeJevProvider}/${freeJevModel}`,
+      object: "model",
+      created: timestamp,
+      owned_by: freeJevProvider,
+      root: freeJevModel,
+      name: freeJevModelName,
+      type: "decisions",
+      api_format: "systemone",
+      supported_endpoints: ["decisions"],
+    });
+  }
+  for (const ccJevModel of ["typesafe/jev", "typesafe/jev-1.14.0"]) {
+    if (
+      isProviderActive(COMMAND_CODE_SYSTEMONE_PROVIDER_ID) &&
+      providerSupportsModel(COMMAND_CODE_SYSTEMONE_PROVIDER_ID, ccJevModel) &&
+      !isModelHiddenBulk(COMMAND_CODE_SYSTEMONE_PROVIDER_ID, ccJevModel, null, "decisions") &&
+      !shouldHidePaid(COMMAND_CODE_SYSTEMONE_PROVIDER_ID, ccJevModel) &&
+      !shouldHideByExposure(COMMAND_CODE_SYSTEMONE_PROVIDER_ID, ccJevModel)
+    ) {
+      models.push({
+        id: `${COMMAND_CODE_SYSTEMONE_PROVIDER_ID}/${ccJevModel}`,
+        object: "model",
+        created: timestamp,
+        owned_by: COMMAND_CODE_SYSTEMONE_PROVIDER_ID,
+        root: ccJevModel,
+        name: ccJevModel === "typesafe/jev" ? "Jev (CommandCode)" : "Jev 1.14.0 (CommandCode)",
+        type: "decisions",
+        api_format: "systemone",
+        supported_endpoints: ["decisions"],
+      });
+    }
   }
 
   // Add custom models (user-defined)

@@ -369,6 +369,7 @@ import { empiriolabsProvider } from "./registry/empiriolabs/index.ts";
 import { ttokenProvider } from "./registry/ttoken/index.ts";
 import { cloudgpuProvider } from "./registry/cloudgpu/index.ts";
 import { subqProvider } from "./registry/subq/index.ts";
+import { opencodeSystemOneProvider } from "./registry/opencode-systemone/index.ts";
 import { llmtrProvider } from "./registry/llmtr/index.ts";
 import { martllmProvider } from "./registry/martllm/index.ts";
 
@@ -743,6 +744,7 @@ export const REGISTRY: Record<string, RegistryEntry> = {
   ttoken: ttokenProvider,
   cloudgpu: cloudgpuProvider,
   subq: subqProvider,
+  "opencode-systemone": opencodeSystemOneProvider,
   llmtr: llmtrProvider,
   martllm: martllmProvider,
   // Last, so its bare upstream ids (anthropic/…, z-ai/…) never shadow another

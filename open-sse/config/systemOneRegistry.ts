@@ -12,6 +12,8 @@
  *   cloudflare-ai/clef[-flash]   → Workers AI /ai/run/@cf/cloudflare/<model>
  *   ollama-local/<model>         → the ollama-local connection's /v1/systemone
  *   subq/subq-snap-preview       → api.subq.ai /v1/systemone
+ *   opencode-systemone/jev-1.13-free → OpenCode Free inference gateway (keyless)
+ *   command-code/typesafe/jev[-<version>] → CommandCode Provider API /v1/systemone
  *
  * The route can also resolve a registered custom System One node.
  */
@@ -51,6 +53,51 @@ const CLOUDFLARE_SYSTEMONE_PREFIXES = ["cloudflare-ai/", "cf/"];
  * Local Ollama (#14667). The URL comes from the `ollama-local` connection's base URL,
  * never from the request; the model id only travels in the JSON body.
  */
+/**
+ * OpenCode Free Jev (DBolt fork): keyless decisions gateway. The provider holds
+ * no credential; the route dispatches without one. Only the free Jev model is
+ * allow-listed — the gateway id becomes part of the request body only.
+ */
+export const OPENCODE_SYSTEMONE_PROVIDER_ID = "opencode-systemone";
+export const OPENCODE_SYSTEMONE_URL = "https://opencode.ai/inference/systemone/v1/systemone";
+export const OPENCODE_SYSTEMONE_MODEL = { id: "jev-1.13-free", name: "Jev 1.13 (OpenCode Free)" };
+const OPENCODE_SYSTEMONE_PREFIX = "opencode-systemone/";
+
+/**
+ * CommandCode Provider API (DBolt fork): serves pinned Jev releases as
+ * `typesafe/jev` and `typesafe/jev-<version>` over the provider's normal
+ * Bearer credential. Checked 2026-10-21 (https://commandcode.ai/models/jev):
+ * $0.04 per 1M input tokens, output free.
+ */
+export const COMMAND_CODE_SYSTEMONE_PROVIDER_ID = "command-code";
+export const COMMAND_CODE_SYSTEMONE_URL = "https://api.commandcode.ai/provider/v1/systemone";
+const COMMAND_CODE_SYSTEMONE_PREFIX = "command-code/";
+
+/** CommandCode serves pinned Jev releases as `typesafe/jev` and `typesafe/jev-<version>`. */
+export function isCommandCodeJevModel(model: string): boolean {
+  return /^typesafe\/jev(?:-|$)/.test(model);
+}
+
+/**
+ * Published Jev rates in USD per 1M tokens (output free), for backends whose
+ * upstream response carries no `usage.cost`. TypeSafe checked 2026-10-05
+ * ($0.042); CommandCode checked 2026-10-21 ($0.04). OpenCode Free is $0.
+ */
+export function nativeSystemOnePricing(
+  provider: string,
+  model: string
+): { input: number; output: number } | null {
+  if (provider === OPENCODE_SYSTEMONE_PROVIDER_ID && model === OPENCODE_SYSTEMONE_MODEL.id) {
+    return { input: 0, output: 0 };
+  }
+  if (provider === COMMAND_CODE_SYSTEMONE_PROVIDER_ID && isCommandCodeJevModel(model)) {
+    return { input: 0.04, output: 0 };
+  }
+  return provider === TYPESAFE_SYSTEMONE_PROVIDER_ID && /^jev-/.test(model)
+    ? { input: 0.042, output: 0 }
+    : null;
+}
+
 export const OLLAMA_LOCAL_SYSTEMONE_PROVIDER_ID = "ollama-local";
 const OLLAMA_LOCAL_SYSTEMONE_PREFIX = "ollama-local/";
 /** Plain Ollama model tags (`qwen3:8b`, `library/llama3.2:latest`); no whitespace or control chars. */
@@ -61,6 +108,8 @@ const BUILTIN_SYSTEM_ONE_PREFIXES = new Set([
   OPENROUTER_DECISIONS_PROVIDER_ID,
   OLLAMA_LOCAL_SYSTEMONE_PROVIDER_ID,
   SUBQ_SYSTEMONE_PROVIDER_ID,
+  OPENCODE_SYSTEMONE_PROVIDER_ID,
+  COMMAND_CODE_SYSTEMONE_PROVIDER_ID,
   ...CLOUDFLARE_SYSTEMONE_PREFIXES.map((prefix) => prefix.slice(0, -1)),
 ]);
 
@@ -70,7 +119,14 @@ export function isSystemOneBuiltinPrefix(prefix: string): boolean {
 }
 
 export type SystemOneBackend =
-  "typesafe" | "openrouter" | "cloudflare" | "ollama-local" | "subq" | "custom";
+  | "typesafe"
+  | "openrouter"
+  | "cloudflare"
+  | "ollama-local"
+  | "subq"
+  | "opencode-systemone"
+  | "command-code"
+  | "custom";
 
 export interface SystemOneTarget {
   backend: SystemOneBackend;
@@ -159,6 +215,26 @@ export function resolveSystemOneTarget(model: string | undefined): SystemOneTarg
       provider: SUBQ_SYSTEMONE_PROVIDER_ID,
       upstreamModel: SUBQ_SYSTEMONE_MODEL.id,
       upstreamUrl: SUBQ_SYSTEMONE_URL,
+    };
+  }
+  if (trimmed.startsWith(OPENCODE_SYSTEMONE_PREFIX)) {
+    const id = trimmed.slice(OPENCODE_SYSTEMONE_PREFIX.length);
+    if (id !== OPENCODE_SYSTEMONE_MODEL.id) return null;
+    return {
+      backend: "opencode-systemone",
+      provider: OPENCODE_SYSTEMONE_PROVIDER_ID,
+      upstreamModel: id,
+      upstreamUrl: OPENCODE_SYSTEMONE_URL,
+    };
+  }
+  if (trimmed.startsWith(COMMAND_CODE_SYSTEMONE_PREFIX)) {
+    const id = trimmed.slice(COMMAND_CODE_SYSTEMONE_PREFIX.length);
+    if (!isCommandCodeJevModel(id)) return null;
+    return {
+      backend: "command-code",
+      provider: COMMAND_CODE_SYSTEMONE_PROVIDER_ID,
+      upstreamModel: id,
+      upstreamUrl: COMMAND_CODE_SYSTEMONE_URL,
     };
   }
   if (/^jev[-/]/i.test(trimmed)) {

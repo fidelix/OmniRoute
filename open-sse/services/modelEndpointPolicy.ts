@@ -8,6 +8,10 @@
  */
 
 import { isDecisionsOnlyProvider } from "../config/decisionsProviders.ts";
+import {
+  COMMAND_CODE_SYSTEMONE_PROVIDER_ID,
+  isCommandCodeJevModel,
+} from "../config/systemOneRegistry.ts";
 import { MARTLLM_IMAGE_PROVIDER } from "../config/providers/registry/martllm/imageModels.ts";
 
 export type ModelEndpointKind =
@@ -125,6 +129,11 @@ export function getModelEndpointDecision(
   // Decisions-only providers (TypeSafe Jev, #14498) are never chat models, even
   // when a stored row carries the synthetic `["chat"]` default.
   if (isDecisionsOnlyProvider(provider)) {
+    return { kind: "non-chat", chatSelectable: false, reason: "provider-policy" };
+  }
+  // CommandCode is a chat provider whose typesafe/jev* models are decisions-only
+  // (DBolt fork): served by POST /v1/systemone, never chat completions.
+  if (providerId === COMMAND_CODE_SYSTEMONE_PROVIDER_ID && isCommandCodeJevModel(modelId)) {
     return { kind: "non-chat", chatSelectable: false, reason: "provider-policy" };
   }
   if (isMartllmImageModel(providerId, modelId)) {

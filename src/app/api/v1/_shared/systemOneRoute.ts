@@ -41,7 +41,12 @@ import {
   isSystemOneCloudflareBackendEnabled,
   isSystemOneOllamaLocalBackendEnabled,
 } from "@/shared/utils/featureFlags";
-import { getCachedProviderNodes } from "@/lib/db/readCache";
+import { handleComboChat } from "@omniroute/open-sse/services/combo.ts";
+import { getModelLockoutInfo } from "@omniroute/open-sse/services/accountFallback.ts";
+import { getComboByName, getCombos } from "@/lib/db/combos";
+import { getProviderConnections } from "@/lib/db/providers";
+import { getCachedProviderNodes, getCachedSettings } from "@/lib/db/readCache";
+import * as log from "@/sse/utils/logger";
 import {
   SYSTEM_ONE_NODE_ID_PREFIX,
   SYSTEM_ONE_NODE_TYPE,
@@ -179,6 +184,180 @@ function bindConnectionUrl(
   }
 }
 
+/**
+ * The credential selector returns nothing both when the backend has no usable
+ * connection and when every connection locked this model after the upstream
+ * reported it missing. The second case is not a credentials problem: answer
+ * 404 so the caller can fix its model list instead of re-checking keys (DBolt
+ * fork, from the systemone-jev-failover stack). Retryable lockouts never get
+ * here — they come back as all-rate-limited (429).
+ */
+async function lockedModelResponse(
+  provider: string,
+  model: string,
+  allowed: string[] | null | undefined
+): Promise<Response | null> {
+  const active = (await getProviderConnections({ provider, isActive: true })).filter(
+    (row: { id: string }) => !allowed || allowed.includes(row.id)
+  );
+  if (!active.length) return null;
+  const locked = active.every((row: { id: string }) =>
+    Boolean(getModelLockoutInfo(provider, row.id, model))
+  );
+  if (!locked) return null;
+  return errorResponse(
+    HTTP_STATUS.NOT_FOUND,
+    `Model ${model} is not available on ${provider}: the upstream reported it missing`
+  );
+}
+
+type DispatchIdentity = ReturnType<typeof toCallLogApiKeyContext>;
+
+/**
+ * One resolved decisions target: credential selection inside the key scope,
+ * keyless dispatch for the OpenCode Free gateway, then the proxy. Shared by
+ * the direct route and by combo attempts (connectionId pins one connection).
+ */
+async function dispatchResolvedTarget(args: {
+  request: Request;
+  body: Record<string, unknown>;
+  model: string | null;
+  target: SystemOneTarget;
+  allowedConnections: string[] | null;
+  identity: DispatchIdentity;
+  signal?: AbortSignal | null;
+  /** Combo attempts only: a 200 without a decisions `answers` object is a failed target, not a success. */
+  validateAnswers?: boolean;
+}): Promise<Response> {
+  const { target } = args;
+  if (args.signal?.aborted) {
+    return errorResponse(499, "System One request aborted by caller");
+  }
+  // Keyless gateway + connection-scoped key: the free provider owns no
+  // connections, so a scoped key can never legitimately reach it (the same
+  // gate the Jev ask fallback applies). Fail the target so combos move on.
+  if (
+    target.backend === "opencode-systemone" &&
+    args.allowedConnections &&
+    args.allowedConnections.length > 0
+  ) {
+    return errorResponse(
+      HTTP_STATUS.BAD_REQUEST,
+      `No active credentials for provider: ${target.provider}`
+    );
+  }
+
+  const credentials = await getProviderCredentialsWithQuotaPreflight(
+    target.provider,
+    null,
+    args.allowedConnections
+  );
+  const keyless = target.backend === "opencode-systemone";
+  if (!credentials && !keyless) {
+    return (
+      (await lockedModelResponse(
+        target.provider,
+        target.upstreamModel,
+        args.allowedConnections
+      )) ??
+      errorResponse(
+        HTTP_STATUS.BAD_REQUEST,
+        `No active credentials for provider: ${target.provider}`
+      )
+    );
+  }
+  if (credentials) {
+    if (isKeyScopeBlockedCredentials(credentials)) {
+      return keyScopeBlockedResponse(target.provider, credentials);
+    }
+    if (isAllRateLimitedCredentials(credentials)) {
+      return rateLimitedProviderResponse(target.provider, credentials);
+    }
+  }
+
+  // The key-scope-blocked and all-rate-limited sentinels were refused above;
+  // what is left is a real credential record (or none, for the keyless gateway).
+  const bound = bindConnectionUrl(
+    target,
+    (credentials ?? {}) as SystemOneCredentials
+  );
+  if ("rejection" in bound) return bound.rejection;
+
+  const response = await runWithCallLogApiKeyContext(args.identity, () =>
+    handleSystemOneProxy({
+      path: new URL(args.request.url).pathname,
+      target: bound.target,
+      body: args.body as Parameters<typeof handleSystemOneProxy>[0]["body"],
+      credentials: (credentials ?? null) as SystemOneCredentials | null,
+      requestedModel: args.model,
+      recordUsage: (usage) =>
+        recordSpecialtyRequestUsage({ ...args.identity, ...usage, endpoint: "/v1/systemone" }),
+    })
+  );
+  if (response.ok && args.validateAnswers) {
+    const shapeOk = await response
+      .clone()
+      .json()
+      .then(
+        (parsed: unknown) =>
+          !!parsed &&
+          typeof parsed === "object" &&
+          typeof (parsed as { answers?: unknown }).answers === "object" &&
+          (parsed as { answers?: unknown }).answers !== null,
+        () => false
+      );
+    if (!shapeOk) {
+      return errorResponse(
+        502,
+        "System One upstream returned a malformed decisions response"
+      );
+    }
+  }
+  if (response.ok && credentials) {
+    await clearRecoveredProviderState(credentials);
+  }
+  return response;
+}
+
+/** Resolve a combo target model string, then dispatch it (fork combo serving). */
+async function dispatchForModelString(
+  request: Request,
+  body: Record<string, unknown>,
+  modelStr: string,
+  args: {
+    allowedConnections: string[] | null;
+    connectionId?: string | null;
+    identity: DispatchIdentity;
+    signal?: AbortSignal | null;
+  }
+): Promise<Response> {
+  if (args.signal?.aborted) {
+    return errorResponse(499, "System One request aborted by caller");
+  }
+  const resolved = await resolveEnabledTarget(modelStr);
+  if ("rejection" in resolved) return resolved.rejection;
+  if (
+    args.connectionId &&
+    args.allowedConnections &&
+    !args.allowedConnections.includes(args.connectionId)
+  ) {
+    return errorResponse(
+      HTTP_STATUS.FORBIDDEN,
+      "Combo account is outside the API key connection allowlist"
+    );
+  }
+  return dispatchResolvedTarget({
+    request,
+    body,
+    model: modelStr,
+    target: resolved.target,
+    allowedConnections: args.connectionId ? [args.connectionId] : args.allowedConnections,
+    identity: args.identity,
+    signal: args.signal,
+    validateAnswers: true,
+  });
+}
+
 async function postHandler(request: Request): Promise<Response> {
   let rawBody: unknown;
   try {
@@ -194,6 +373,40 @@ async function postHandler(request: Request): Promise<Response> {
   const body = validation.data;
   const model = typeof body.model === "string" ? body.model.trim() : undefined;
 
+  // DBolt fork: a fill-first/priority combo alias resolves through the combo
+  // attempt loop, so one decisions alias can try the keyless OpenCode Free
+  // gateway and fail over to CommandCode. Direct models keep the flow below.
+  const combo = model ? await getComboByName(model) : null;
+  if (combo) {
+    if (!["fill-first", "priority"].includes(combo.strategy ?? "priority")) {
+      return errorResponse(
+        HTTP_STATUS.BAD_REQUEST,
+        "System One combos support fill-first or priority"
+      );
+    }
+    const policy = await enforceApiKeyPolicy(request, model);
+    if (policy.rejection) return policy.rejection;
+    const scope = await resolveKeyConnectionScope(policy.apiKeyInfo);
+    if (scope.rejection) return scope.rejection;
+    const identity = toCallLogApiKeyContext(policy.apiKeyInfo);
+    return handleComboChat({
+      body: { ...body, stream: false },
+      combo,
+      allCombos: await getCombos(),
+      settings: await getCachedSettings(),
+      log,
+      signal: request.signal,
+      apiKeyAllowedConnections: policy.apiKeyInfo?.allowedConnections ?? null,
+      handleSingleModel: async (_attemptBody, modelStr, target) =>
+        dispatchForModelString(request, body, modelStr, {
+          allowedConnections: scope.allowedConnections,
+          connectionId: target?.connectionId ?? null,
+          identity,
+          signal: target?.modelAbortSignal ?? request.signal,
+        }),
+    });
+  }
+
   const resolved = await resolveEnabledTarget(model);
   if ("rejection" in resolved) return resolved.rejection;
   const { target } = resolved;
@@ -206,45 +419,15 @@ async function postHandler(request: Request): Promise<Response> {
   const scope = await resolveKeyConnectionScope(policy.apiKeyInfo);
   if (scope.rejection) return scope.rejection;
 
-  const credentials = await getProviderCredentialsWithQuotaPreflight(
-    target.provider,
-    null,
-    scope.allowedConnections
-  );
-  if (!credentials) {
-    return errorResponse(
-      HTTP_STATUS.BAD_REQUEST,
-      `No active credentials for provider: ${target.provider}`
-    );
-  }
-  if (isKeyScopeBlockedCredentials(credentials)) {
-    return keyScopeBlockedResponse(target.provider, credentials);
-  }
-  if (isAllRateLimitedCredentials(credentials)) {
-    return rateLimitedProviderResponse(target.provider, credentials);
-  }
-
-  // The key-scope-blocked and all-rate-limited sentinels were refused above;
-  // what is left is a real credential record.
-  const bound = bindConnectionUrl(target, credentials as SystemOneCredentials);
-  if ("rejection" in bound) return bound.rejection;
-
-  const identity = toCallLogApiKeyContext(policy.apiKeyInfo);
-  const response = await runWithCallLogApiKeyContext(identity, () =>
-    handleSystemOneProxy({
-      path: new URL(request.url).pathname,
-      target: bound.target,
-      body,
-      credentials: credentials as SystemOneCredentials,
-      requestedModel: model ?? null,
-      recordUsage: (usage) =>
-        recordSpecialtyRequestUsage({ ...identity, ...usage, endpoint: "/v1/systemone" }),
-    })
-  );
-  if (response.ok) {
-    await clearRecoveredProviderState(credentials);
-  }
-  return response;
+  return dispatchResolvedTarget({
+    request,
+    body,
+    model: model ?? null,
+    target,
+    allowedConnections: scope.allowedConnections,
+    identity: toCallLogApiKeyContext(policy.apiKeyInfo),
+    signal: request.signal,
+  });
 }
 
 export function createSystemOneRouteHandlers(pathname: string) {

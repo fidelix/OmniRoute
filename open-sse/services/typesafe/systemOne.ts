@@ -61,6 +61,12 @@ export type SystemOneChoiceResult = SystemOneChoiceSuccess | SystemOneChoiceUnav
 
 export type EvaluateSystemOneChoiceOptions = {
   apiKey: string | null | undefined;
+  /**
+   * Allow a keyless call (DBolt fork): the OpenCode Free Jev gateway needs no
+   * credential. Only meaningful together with an explicit keyless `baseUrl` /
+   * `model`; without it a missing key still answers `missing_api_key`.
+   */
+  allowKeyless?: boolean;
   state: string;
   criteria: SystemOneChoiceCriteria;
   /** Defaults to a routing-oriented instruction. */
@@ -173,7 +179,7 @@ export async function evaluateSystemOneChoice(
   options: EvaluateSystemOneChoiceOptions
 ): Promise<SystemOneChoiceResult> {
   const apiKey = typeof options.apiKey === "string" ? options.apiKey.trim() : "";
-  if (!apiKey) {
+  if (!apiKey && !options.allowKeyless) {
     return unavailable("missing_api_key", "No TypeSafe API key configured");
   }
 
@@ -241,7 +247,7 @@ export async function evaluateSystemOneChoice(
 
   const result = await postDecisionJson({
     url: `${baseUrl}${TYPESAFE_SYSTEM_ONE_PATH}`,
-    headers: { Authorization: `Bearer ${apiKey}` },
+    headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
     body: {
       model,
       state,

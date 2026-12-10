@@ -8,6 +8,11 @@
  * OpenRouter-hosted decisions models, `cloudflare-ai/<jev|clef|clef-flash>` (or
  * `cf/`) for Cloudflare Workers AI. GET lists decisions-capable models.
  *
+ * DBolt fork: a fill-first/priority combo name resolves through the combo
+ * attempt loop (`opencode-systemone/jev-1.13-free` keyless, then
+ * `command-code/typesafe/jev[-<version>]`), so one alias can fail over
+ * between decisions backends.
+ *
  * Not a chat endpoint — decisions models never join chat pickers or combos.
  */
 
