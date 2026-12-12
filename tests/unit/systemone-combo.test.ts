@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 
@@ -384,13 +385,277 @@ test(
   }
 );
 
+// Each invalid fixture starts with an independent breaker state (beforeEach).
+for (const invalid of [
+  { probabilities: undefined },
+  { probabilities: { billing: 1 } },
+  { probabilities: { billing: 1, support: 0, other: 0 } },
+  { probabilities: { billing: 1, other: 0 } },
+  { probabilities: { billing: "1", support: 0 } },
+  { probabilities: { billing: 1.1, support: -0.1 } },
+  { probabilities: { billing: 0.5, support: 0.1 } },
+  { probabilities: { billing: 0.51, support: 0.500002 } },
+  { probabilities: { billing: 0.497, support: 0.503 } },
+  { probabilities: { billing: 0.1, support: 0.9 } },
+  { choice: "other" },
+  { confidence: 1.5 },
+]) {
+  test(`choice fails over for invalid alternative or probability: ${JSON.stringify(invalid)}`, async () => {
+    script((call) =>
+      call.url === URLS[0]
+        ? Response.json({
+            model: call.body.model,
+            answers: { team: { ...ANSWERS.team, ...invalid } },
+            usage: { input_tokens: 10, output_tokens: 2 },
+          })
+        : success(call)
+    );
+    const response = await POST(request());
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual(
+      calls.map((call) => call.url),
+      URLS.slice(0, 2)
+    );
+    assert.deepEqual((await response.json()).answers, ANSWERS);
+  });
+}
+
+for (const usage of [
+  undefined,
+  null,
+  {},
+  { input_tokens: 1 },
+  { output_tokens: 0 },
+  { input_tokens: null, output_tokens: 0 },
+  { input_tokens: 1, output_tokens: "0" },
+  { input_tokens: -1, output_tokens: 1 },
+  { input_tokens: 0, output_tokens: 0.5 },
+  { input_tokens: 2147483647, output_tokens: 1 },
+]) {
+  test(`choice fails over without estimating tokens for usage: ${JSON.stringify(usage)}`, async () => {
+    script((call) =>
+      call.url === URLS[0]
+        ? Response.json({ model: call.body.model, answers: ANSWERS, usage })
+        : success(call)
+    );
+    const response = await POST(request());
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual(
+      calls.map((call) => call.url),
+      URLS.slice(0, 2)
+    );
+    assert.deepEqual((await response.json()).usage, {
+      input_tokens: 1000,
+      output_tokens: 0,
+      cost: 0,
+    });
+  });
+}
+
+test("valid zero usage, int32 limit, low confidence and ties are preserved", async () => {
+  const answers = {
+    team: {
+      type: "choice",
+      choice: "support",
+      probabilities: { billing: 0.5, support: 0.5 },
+      confidence: 0.42,
+    },
+  };
+  for (const usage of [
+    { input_tokens: 0, output_tokens: 0 },
+    { input_tokens: 2147483646, output_tokens: 1 },
+  ]) {
+    script((call) => Response.json({ model: call.body.model, answers, usage }));
+    const response = await POST(request());
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual(await response.json(), {
+      model: UPSTREAM_MODELS[0],
+      answers,
+      usage: { ...usage, cost: 0 },
+    });
+    assert.equal(calls.length, 1);
+  }
+});
+
+test("all four missing usage fail closed, including partial Gemini metadata", async () => {
+  script((call) =>
+    Response.json({
+      model: call.body.model,
+      answers: ANSWERS,
+      usageMetadata: { promptTokenCount: 99 },
+    })
+  );
+  const response = await POST(request());
+  assert.ok(response.status >= 500, await response.clone().text());
+  assert.deepEqual(
+    calls.map((call) => call.url),
+    URLS
+  );
+  const payload = await response.json();
+  assert.equal(payload.usage, undefined);
+  assert.equal(payload.answers, undefined);
+});
+
+test("rounded distributions and non-allow outcomes stop at the first valid provider", async () => {
+  const questions = {
+    policy: { type: "choice", criteria: { allow: "Proceed", confirm: "Ask", block: "Block" } },
+  };
+  for (const [choice, probabilities] of [
+    ["confirm", { allow: 0.335, confirm: 0.33, block: 0.33 }],
+    ["block", { allow: 0.33, confirm: 0.33, block: 0.33 }],
+    ["allow", { allow: 0.4, confirm: 0.3, block: 0.3 }],
+  ] as const) {
+    const answers = { policy: { type: "choice", choice, probabilities } };
+    script((call) =>
+      Response.json({
+        model: call.body.model,
+        answers,
+        usage: { input_tokens: 7, output_tokens: 0 },
+      })
+    );
+    const response = await POST(request(undefined, undefined, { ...BODY, questions }));
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual((await response.json()).answers, answers);
+    assert.equal(calls.length, 1);
+  }
+});
+
+// Opt in with SYSTEMONE_SDK_CONTRACT=1 and NODE_PATH pointing at the consumer's
+// node_modules. Both HTTP hops stay in process; the SDK is not a proxy dependency.
+if (process.env.SYSTEMONE_SDK_CONTRACT === "1") {
+  test("real @ai-sdk/typesafe-ai 3.0.50: doDecide → decisions → normalized winner or failure", async () => {
+    const require = createRequire(import.meta.url);
+    const { createTypeSafeAi, VERSION } = await import(require.resolve("@ai-sdk/typesafe-ai"));
+    assert.equal(VERSION, "3.0.50");
+    const key = await keys.createApiKey("SDK contract", "offline-sdk");
+    const requests: unknown[] = [];
+    const transport = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = new Request(input, init);
+      assert.equal(req.url, "https://omniroute.invalid/v1/systemone");
+      assert.equal(req.method, "POST");
+      requests.push(await req.clone().json());
+      return POST(req);
+    };
+    const sdk = createTypeSafeAi({
+      baseURL: "https://omniroute.invalid/v1",
+      apiKey: key.key,
+      fetch: transport,
+    });
+    const model = sdk.decisionModel("decisions");
+    const id = "outra/ação 7";
+    const state = { text: "classificar", tags: ["one", "two"] };
+    const criteria = { allow: "Proceed", confirm: "Ask", block: "Block" };
+    const questions = {
+      policy: { type: "choice", criteria, instructions: "Pick one" },
+      [id]: { type: "choice", criteria: { "sim?": "Yes", "não!": "No" } },
+    };
+    const answer = {
+      type: "choice",
+      choice: "confirm",
+      probabilities: { allow: 0.2, confirm: 0.55, block: 0.25 },
+    };
+    const answers = {
+      policy: answer,
+      [id]: {
+        type: "choice",
+        choice: "não!",
+        probabilities: { "sim?": 0.05, "não!": 0.95 },
+        confidence: 0.72,
+      },
+    };
+    const decide = () =>
+      model.doDecide({
+        state: [{ type: "json", value: state }],
+        questions,
+        abortSignal: AbortSignal.timeout(8000),
+      });
+    script((call) => {
+      const usage = { input_tokens: 11, output_tokens: 0 };
+      if (call.url === URLS[0]) return Response.json({ answers, usage: { input_tokens: 11 } });
+      if (call.url === URLS[1])
+        return Response.json({
+          answers: { ...answers, policy: { ...answer, probabilities: { confirm: 1 } } },
+          usage,
+        });
+      if (call.url === URLS[2])
+        return Response.json({
+          answers: { ...answers, [id]: { ...answers[id], choice: "unknown" } },
+          usage,
+        });
+      return Response.json({
+        answers,
+        usageMetadata: { promptTokenCount: 17, candidatesTokenCount: 0 },
+      });
+    });
+    const result = await decide();
+    assert.deepEqual(requests, [{ model: "decisions", state, questions }]);
+    assert.deepEqual(
+      calls.map((call) => call.url),
+      URLS
+    );
+    assert.deepEqual(calls[3].body, { model: UPSTREAM_MODELS[3], input: state, questions });
+    assert.equal(result.response.modelId, UPSTREAM_MODELS[3]);
+    assert.deepEqual(result.answers.policy, answer);
+    assert.deepEqual(result.answers[id].probabilities, answers[id].probabilities);
+    assert.deepEqual(result.usage, { inputTokens: 17, outputTokens: 0 });
+    assert.deepEqual(result.providerMetadata.typesafe.confidence, { [id]: 0.72 });
+
+    script(() => Response.json({ answers }));
+    await assert.rejects(decide(), (err: { statusCode: number }) => err.statusCode >= 500);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(
+      calls.map((call) => call.url),
+      URLS
+    );
+    const usageRows = core
+      .getDbInstance()
+      .prepare(
+        "SELECT provider, tokens_input, tokens_output FROM usage_history WHERE api_key_id = ? AND success = 1"
+      )
+      .all(key.id);
+    assert.deepEqual(usageRows, [{ provider: "gemini", tokens_input: 17, tokens_output: 0 }]);
+
+    const block = {
+      type: "choice",
+      choice: "block",
+      probabilities: { allow: 0.25, confirm: 0.3, block: 0.45 },
+    };
+    script(() =>
+      Response.json({
+        answers: { policy: block },
+        usage: { input_tokens: 9, output_tokens: 2 },
+      })
+    );
+    const text = await model.doDecide({
+      state: [{ type: "text", text: BODY.state }],
+      questions: { policy: questions.policy },
+      abortSignal: AbortSignal.timeout(8000),
+    });
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests[2], {
+      model: "decisions",
+      state: BODY.state,
+      questions: { policy: questions.policy },
+    });
+    assert.deepEqual(
+      calls.map((call) => call.url),
+      [URLS[0]]
+    );
+    assert.equal(text.response.modelId, UPSTREAM_MODELS[0]);
+    assert.deepEqual(text.answers.policy, block);
+    assert.deepEqual(text.usage, { inputTokens: 9, outputTokens: 2 });
+  });
+}
+
 test("missing, mismatched and incomplete answers cannot win a decision", async () => {
   script((call) => {
-    if (call.url === URLS[0]) return Response.json({ answers: { other: ANSWERS.team } });
+    const usage = { input_tokens: 3, output_tokens: 1 };
+    if (call.url === URLS[0]) return Response.json({ usage, answers: { other: ANSWERS.team } });
     if (call.url === URLS[1])
-      return Response.json({ answers: { team: { type: "score", score: 0.4 } } });
-    if (call.url === URLS[2]) return Response.json({ answers: { team: { type: "choice" } } });
-    return Response.json({ error: "No decision", answers: ANSWERS });
+      return Response.json({ usage, answers: { team: { type: "score", score: 0.4 } } });
+    if (call.url === URLS[2])
+      return Response.json({ usage, answers: { team: { type: "choice" } } });
+    return Response.json({ usage, error: "No decision", answers: ANSWERS });
   });
   const response = await POST(request());
   assert.ok(response.status >= 500, await response.clone().text());

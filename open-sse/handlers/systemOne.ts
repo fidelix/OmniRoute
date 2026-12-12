@@ -325,21 +325,63 @@ const decisionAnswersSchema = z.record(
   z.string(),
   z.object({ type: z.string().min(1) }).catchall(z.unknown())
 );
-const nonNegativeTokenCount = z.number().int().nonnegative().optional();
+const tokenCount = z.number().int().nonnegative();
+
+// The SDK accepts partial usage, but the consumer's ledger needs both real
+// counts and stores their sum as a signed 32-bit integer.
+const choiceUsageSchema = z
+  .object({ input_tokens: tokenCount, output_tokens: tokenCount })
+  .refine(({ input_tokens, output_tokens }) => input_tokens + output_tokens <= 2_147_483_647);
+
+const probability = z.number().min(0).max(1);
+const choiceAnswerSchema = z.object({
+  choice: z.string().min(1),
+  probabilities: z.record(z.string(), probability),
+  confidence: probability.nullish(),
+});
+
+// TypeSafe declares probabilityDecimals: 2. Follow the classifier's rounding
+// tolerance without applying its policy threshold or changing the distribution.
+const HALF_PROBABILITY_STEP = 0.005;
+function isCoherentChoice(answer: unknown, criteria: unknown): boolean {
+  if (!criteria || typeof criteria !== "object" || Array.isArray(criteria)) return false;
+  const result = choiceAnswerSchema.safeParse(answer);
+  if (!result.success) return false;
+  const { choice, probabilities } = result.data;
+  const alternatives = Object.keys(criteria);
+  if (
+    !Object.hasOwn(criteria, choice) ||
+    Object.keys(probabilities).length !== alternatives.length
+  ) {
+    return false;
+  }
+  let sum = 0;
+  let max = 0;
+  for (const key of alternatives) {
+    if (!Object.hasOwn(probabilities, key)) return false;
+    sum += probabilities[key];
+    max = Math.max(max, probabilities[key]);
+  }
+  return (
+    Math.abs(sum - 1) <= 1e-6 + alternatives.length * HALF_PROBABILITY_STEP &&
+    probabilities[choice] >= max - HALF_PROBABILITY_STEP
+  );
+}
+
 const geminiDecisionResponseSchema = z.object({
   error: z.null().optional(),
   answers: z.unknown(),
   usage: z
     .object({
-      input_tokens: nonNegativeTokenCount,
-      output_tokens: nonNegativeTokenCount,
+      input_tokens: tokenCount.optional(),
+      output_tokens: tokenCount.optional(),
       cost: z.number().nonnegative().optional(),
     })
     .optional(),
   usageMetadata: z
     .object({
-      promptTokenCount: nonNegativeTokenCount,
-      candidatesTokenCount: nonNegativeTokenCount,
+      promptTokenCount: tokenCount.optional(),
+      candidatesTokenCount: tokenCount.optional(),
     })
     .optional(),
 });
@@ -364,10 +406,24 @@ function normalizeGeminiDecision(
   };
 }
 
-function hasRequestedAnswers(answers: unknown, questions: unknown): boolean {
-  const result = decisionAnswersSchema.safeParse(answers);
+function hasRequestedAnswers(
+  parsed: SystemOneUpstreamResponse | null,
+  options: SystemOneProxyOptions
+): boolean {
+  const questions = options.body.questions;
+  const result = decisionAnswersSchema.safeParse(parsed?.answers);
   if (!result.success || !questions || typeof questions !== "object") return false;
   const entries = Object.entries(questions);
+  const choiceCombo =
+    options.validateAnswers && entries.some(([, question]) => question?.type === "choice");
+  if (
+    choiceCombo &&
+    (!choiceUsageSchema.safeParse(parsed?.usage).success ||
+      Object.keys(result.data).length !== entries.length ||
+      (parsed?.model != null && typeof parsed.model !== "string"))
+  ) {
+    return false;
+  }
   return (
     entries.length > 0 &&
     entries.every(([id, question]) => {
@@ -376,7 +432,9 @@ function hasRequestedAnswers(answers: unknown, questions: unknown): boolean {
       if (question?.type && question.type !== answer.type) return false;
       switch (answer.type) {
         case "choice":
-          return typeof answer.choice === "string" && answer.choice.length > 0;
+          return choiceCombo
+            ? isCoherentChoice(answer, question.criteria)
+            : typeof answer.choice === "string" && answer.choice.length > 0;
         case "score":
           return typeof answer.score === "number";
         case "noul":
@@ -432,8 +490,8 @@ function logDecisionCall(
     provider: options.target.provider,
     duration: Date.now() - outcome.startTime,
     tokens: {
-      prompt_tokens: outcome.usage?.input_tokens ?? 0,
-      completion_tokens: outcome.usage?.output_tokens ?? 0,
+      prompt_tokens: outcome.usage?.input_tokens,
+      completion_tokens: outcome.usage?.output_tokens,
     },
     connectionId: options.credentials?.connectionId || null,
     ...(outcome.ok ? {} : { error: outcome.error }),
@@ -485,14 +543,17 @@ async function readDecisionResponse(
     (options.validateAnswers ||
       options.target.backend === "gemini" ||
       options.target.backend === "opencode-go") &&
-    (normalized.parsed?.error ||
-      !hasRequestedAnswers(normalized.parsed?.answers, options.body.questions))
+    (normalized.parsed?.error || !hasRequestedAnswers(normalized.parsed, options))
   ) {
     normalized.status = 502;
     normalized.parsed = { message: "System One upstream returned a malformed decisions response" };
   }
-  const { parsed } = normalized;
   const ok = normalized.status >= 200 && normalized.status < 300;
+  const { parsed } = normalized;
+  // Without a reported id the SDK would label the winner with the combo alias.
+  if (ok && options.validateAnswers && parsed && !parsed.model) {
+    parsed.model = options.target.upstreamModel;
+  }
   // An error on a redacted backend never reports an upstream-supplied model name.
   const answeredModel =
     ok || !redact
