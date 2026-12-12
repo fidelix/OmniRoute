@@ -14,16 +14,17 @@
  * handleJinaFoundationProxy (POST /v1/classify).
  */
 
+import { z } from "zod";
+import { attachOmniRouteMetaHeaders } from "@/domain/omnirouteResponseMeta";
+import { calculateCostDetailed } from "@/lib/usage/costCalculator";
+import { isFlatRateProvider } from "@/lib/usage/flatRateProviders";
+import { saveCallLog } from "@/lib/usageDb";
+import { generateRequestId } from "@/shared/utils/requestId";
+
 import { applyOpenRouterRouting } from "../services/openRouterRouting.ts";
 import { CORS_HEADERS } from "../utils/cors.ts";
 import { errorResponse, sanitizeErrorMessage } from "../utils/error.ts";
-import { attachOmniRouteMetaHeaders } from "@/domain/omnirouteResponseMeta";
-import { generateRequestId } from "@/shared/utils/requestId";
-import { saveCallLog } from "@/lib/usageDb";
-import {
-  nativeSystemOnePricing,
-  type SystemOneTarget,
-} from "../config/systemOneRegistry.ts";
+import { nativeSystemOnePricing, type SystemOneTarget } from "../config/systemOneRegistry.ts";
 import {
   buildCloudflareDecisionRequest,
   cloudflareErrorMessage,
@@ -55,6 +56,9 @@ export interface SystemOneProxyOptions {
   /** Client-requested model id (for logs when upstream reports none). */
   requestedModel?: string | null;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal | null;
+  /** A combo may only stop on a complete decision, not just HTTP 200. */
+  validateAnswers?: boolean;
   recordUsage?: (usage: {
     provider: string;
     model: string;
@@ -86,7 +90,11 @@ function parseUpstreamBody(text: string): SystemOneUpstreamResponse | null {
 
 function upstreamErrorMessage(parsed: SystemOneUpstreamResponse | null): string | undefined {
   const { message, error } = parsed ?? {};
-  return message || (typeof error === "string" ? error : error?.message);
+  const candidate = typeof error === "string" ? error : error?.message;
+  return (
+    (typeof message === "string" && message) ||
+    (typeof candidate === "string" ? candidate : undefined)
+  );
 }
 
 function buildSuccessResponse(
@@ -108,7 +116,12 @@ function buildSuccessResponse(
 const SECRET_FRAGMENT_LEN = 8;
 
 function shouldRedactConnectionSecrets(target: SystemOneTarget): boolean {
-  return target.backend === "cloudflare" || target.backend === "custom";
+  return (
+    target.backend === "cloudflare" ||
+    target.backend === "custom" ||
+    target.backend === "gemini" ||
+    target.backend === "opencode-go"
+  );
 }
 
 /**
@@ -254,10 +267,9 @@ function buildDecisionRequest(
   if (!url && target.backend === "custom") {
     return { status: 400, message: "Invalid or blocked System One base URL" };
   }
-  return {
-    url,
-    body: { model: target.upstreamModel, state: body.state, questions: body.questions },
-  };
+  // Gemini Decisions uses the same typed questions, but calls the state `input`.
+  const input = target.backend === "gemini" ? { input: body.state } : { state: body.state };
+  return { url, body: { model: target.upstreamModel, ...input, questions: body.questions } };
 }
 
 function resolveCustomDecisionUrl(target: SystemOneTarget): string {
@@ -279,17 +291,26 @@ function postDecision(
   request: DecisionRequest,
   token: string | null | undefined
 ): Promise<Response> {
+  const { target, fetchImpl, credentials, signal } = options;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+  if (target.backend === "gemini" && credentials?.apiKey) {
+    headers["x-goog-api-key"] = credentials.apiKey;
+  } else if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
   const init: RequestInit = {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      // A local Ollama needs no key; send one only when the connection has it.
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
+    headers,
     body: JSON.stringify(request.body),
+    signal,
+    // Do not forward decisions or vendor keys (including x-goog-api-key) to a redirect target.
+    ...(target.backend === "gemini" || target.backend === "opencode-go"
+      ? { redirect: "error" }
+      : {}),
   };
-  const { target, fetchImpl } = options;
   if (target.backend !== "custom") return (fetchImpl ?? fetch)(request.url, init);
 
   // A configured URL must never forward the decision body or key to a redirect target.
@@ -298,6 +319,131 @@ function postDecision(
   return dispatchGuarded(target.provider, request.url, init, {
     providerSpecificData: { baseUrl: target.upstreamUrl },
   });
+}
+
+const decisionAnswersSchema = z.record(
+  z.string(),
+  z.object({ type: z.string().min(1) }).catchall(z.unknown())
+);
+const tokenCount = z.number().int().nonnegative();
+
+// The SDK accepts partial usage, but the consumer's ledger needs both real
+// counts and stores their sum as a signed 32-bit integer.
+const choiceUsageSchema = z
+  .object({ input_tokens: tokenCount, output_tokens: tokenCount })
+  .refine(({ input_tokens, output_tokens }) => input_tokens + output_tokens <= 2_147_483_647);
+
+const probability = z.number().min(0).max(1);
+const choiceAnswerSchema = z.object({
+  choice: z.string().min(1),
+  probabilities: z.record(z.string(), probability),
+  confidence: probability.nullish(),
+});
+
+// TypeSafe declares probabilityDecimals: 2. Follow the classifier's rounding
+// tolerance without applying its policy threshold or changing the distribution.
+const HALF_PROBABILITY_STEP = 0.005;
+function isCoherentChoice(answer: unknown, criteria: unknown): boolean {
+  if (!criteria || typeof criteria !== "object" || Array.isArray(criteria)) return false;
+  const result = choiceAnswerSchema.safeParse(answer);
+  if (!result.success) return false;
+  const { choice, probabilities } = result.data;
+  const alternatives = Object.keys(criteria);
+  if (
+    !Object.hasOwn(criteria, choice) ||
+    Object.keys(probabilities).length !== alternatives.length
+  ) {
+    return false;
+  }
+  let sum = 0;
+  let max = 0;
+  for (const key of alternatives) {
+    if (!Object.hasOwn(probabilities, key)) return false;
+    sum += probabilities[key];
+    max = Math.max(max, probabilities[key]);
+  }
+  return (
+    Math.abs(sum - 1) <= 1e-6 + alternatives.length * HALF_PROBABILITY_STEP &&
+    probabilities[choice] >= max - HALF_PROBABILITY_STEP
+  );
+}
+
+const geminiDecisionResponseSchema = z.object({
+  error: z.null().optional(),
+  answers: z.unknown(),
+  usage: z
+    .object({
+      input_tokens: tokenCount.optional(),
+      output_tokens: tokenCount.optional(),
+      cost: z.number().nonnegative().optional(),
+    })
+    .optional(),
+  usageMetadata: z
+    .object({
+      promptTokenCount: tokenCount.optional(),
+      candidatesTokenCount: tokenCount.optional(),
+    })
+    .optional(),
+});
+
+function normalizeGeminiDecision(
+  parsed: SystemOneUpstreamResponse | null,
+  target: SystemOneTarget
+): SystemOneUpstreamResponse | null {
+  const result = geminiDecisionResponseSchema.safeParse(parsed);
+  if (!result.success) return null;
+  const { answers, usage, usageMetadata } = result.data;
+  const inputTokens = usage?.input_tokens ?? usageMetadata?.promptTokenCount;
+  const outputTokens = usage?.output_tokens ?? usageMetadata?.candidatesTokenCount;
+  return {
+    model: target.upstreamModel,
+    answers,
+    usage: {
+      ...(inputTokens === undefined ? {} : { input_tokens: inputTokens }),
+      ...(outputTokens === undefined ? {} : { output_tokens: outputTokens }),
+      ...(usage?.cost === undefined ? {} : { cost: usage.cost }),
+    },
+  };
+}
+
+function hasRequestedAnswers(
+  parsed: SystemOneUpstreamResponse | null,
+  options: SystemOneProxyOptions
+): boolean {
+  const questions = options.body.questions;
+  const result = decisionAnswersSchema.safeParse(parsed?.answers);
+  if (!result.success || !questions || typeof questions !== "object") return false;
+  const entries = Object.entries(questions);
+  const choiceCombo =
+    options.validateAnswers && entries.some(([, question]) => question?.type === "choice");
+  if (
+    choiceCombo &&
+    (!choiceUsageSchema.safeParse(parsed?.usage).success ||
+      Object.keys(result.data).length !== entries.length ||
+      (parsed?.model != null && typeof parsed.model !== "string"))
+  ) {
+    return false;
+  }
+  return (
+    entries.length > 0 &&
+    entries.every(([id, question]) => {
+      if (!Object.hasOwn(result.data, id)) return false;
+      const answer = result.data[id];
+      if (question?.type && question.type !== answer.type) return false;
+      switch (answer.type) {
+        case "choice":
+          return choiceCombo
+            ? isCoherentChoice(answer, question.criteria)
+            : typeof answer.choice === "string" && answer.choice.length > 0;
+        case "score":
+          return typeof answer.score === "number";
+        case "noul":
+          return typeof answer.probability === "number";
+        default:
+          return true; // Preserve backend-specific question types.
+      }
+    })
+  );
 }
 
 /**
@@ -311,6 +457,12 @@ function normalizeBackendBody(
   parsed: SystemOneUpstreamResponse | null,
   credentials: SystemOneCredentials | null
 ): { status: number; parsed: SystemOneUpstreamResponse | null } {
+  if (target.backend === "gemini" && status >= 200 && status < 300) {
+    const decision = normalizeGeminiDecision(parsed, target);
+    return decision
+      ? { status, parsed: decision }
+      : { status: 502, parsed: { message: "Gemini returned a malformed decisions response" } };
+  }
   if (target.backend !== "cloudflare") return { status, parsed };
   const message = cloudflareErrorMessage(parsed);
   if (status < 200 || status >= 300) return { status, parsed: message ? { message } : parsed };
@@ -338,8 +490,8 @@ function logDecisionCall(
     provider: options.target.provider,
     duration: Date.now() - outcome.startTime,
     tokens: {
-      prompt_tokens: outcome.usage?.input_tokens ?? 0,
-      completion_tokens: outcome.usage?.output_tokens ?? 0,
+      prompt_tokens: outcome.usage?.input_tokens,
+      completion_tokens: outcome.usage?.output_tokens,
     },
     connectionId: options.credentials?.connectionId || null,
     ...(outcome.ok ? {} : { error: outcome.error }),
@@ -358,7 +510,7 @@ interface DecisionOutcome {
   status: number;
   ok: boolean;
   parsed: SystemOneUpstreamResponse | null;
-  /** Upstream text, with connection secrets removed from Cloudflare and custom errors. */
+  /** Upstream text, with connection secrets removed from redacted backends' errors. */
   text: string;
   usage: SystemOneUpstreamResponse["usage"];
   answeredModel: string;
@@ -385,9 +537,24 @@ async function readDecisionResponse(
     parseUpstreamBody(text),
     options.credentials
   );
-  const { parsed } = normalized;
+  if (
+    res.ok &&
+    normalized.status < 300 &&
+    (options.validateAnswers ||
+      options.target.backend === "gemini" ||
+      options.target.backend === "opencode-go") &&
+    (normalized.parsed?.error || !hasRequestedAnswers(normalized.parsed, options))
+  ) {
+    normalized.status = 502;
+    normalized.parsed = { message: "System One upstream returned a malformed decisions response" };
+  }
   const ok = normalized.status >= 200 && normalized.status < 300;
-  // A failed Cloudflare or custom call never reports an upstream-supplied model name.
+  const { parsed } = normalized;
+  // Without a reported id the SDK would label the winner with the combo alias.
+  if (ok && options.validateAnswers && parsed && !parsed.model) {
+    parsed.model = options.target.upstreamModel;
+  }
+  // An error on a redacted backend never reports an upstream-supplied model name.
   const answeredModel =
     ok || !redact
       ? resolveAnsweredModel(parsed, options)
@@ -425,14 +592,20 @@ async function recordDecisionUsage(
 }
 
 /**
- * Published-rate cost estimate (USD) for backends whose response carries no
- * `usage.cost` (CommandCode Provider API). Returns null when the backend has
- * no published rate, so upstream-reported costs always win.
+ * Estimate cost only when the backend omits `usage.cost`. Go follows the existing
+ * subscription policy; Gemini uses the configured price for the decision model.
+ * Keep the native Jev fallback rates for the existing backends.
  */
-function estimatedDecisionCostUsd(
+async function estimatedDecisionCostUsd(
   target: SystemOneTarget,
   usage: SystemOneUpstreamResponse["usage"]
-): number | null {
+): Promise<number | null> {
+  if (target.backend === "opencode-go" && isFlatRateProvider(target.provider)) return 0;
+  if (target.backend === "gemini") {
+    if (usage?.input_tokens === undefined && usage?.output_tokens === undefined) return null;
+    const cost = await calculateCostDetailed(target.provider, target.upstreamModel, usage);
+    return cost.priced ? cost.costUsd : null;
+  }
   const pricing = nativeSystemOnePricing(target.provider, target.upstreamModel);
   if (!pricing) return null;
   const input = usage?.input_tokens ?? 0;
@@ -469,12 +642,11 @@ export async function handleSystemOneProxy(options: SystemOneProxyOptions): Prom
     const { status, ok, parsed, text, usage, answeredModel, upstreamError, retryAfter } =
       await readDecisionResponse(options, res);
 
-    // Backends that omit usage.cost (CommandCode) get the published-rate
-    // estimate so the call log, meta headers and usage record carry a cost.
+    // Backends that omit usage.cost use OmniRoute's known pricing, if available.
     let effectiveParsed = parsed;
     let effectiveUsage = usage;
     if (ok && parsed && typeof parsed.usage?.cost !== "number") {
-      const estimated = estimatedDecisionCostUsd(options.target, parsed.usage);
+      const estimated = await estimatedDecisionCostUsd(options.target, parsed.usage);
       if (estimated !== null) {
         effectiveUsage = { ...parsed.usage, cost: estimated };
         effectiveParsed = { ...parsed, usage: effectiveUsage };
@@ -486,7 +658,7 @@ export async function handleSystemOneProxy(options: SystemOneProxyOptions): Prom
       ok,
       model: answeredModel,
       usage: effectiveUsage,
-      error: upstreamError || safeErrorText(text, options).slice(0, 500),
+      error: ok ? "" : upstreamError || safeErrorText(text, options).slice(0, 500),
       startTime,
     });
 
@@ -498,7 +670,10 @@ export async function handleSystemOneProxy(options: SystemOneProxyOptions): Prom
         status,
         upstreamError || `Provider returned HTTP ${status}`,
         retryAfter
-          ? { retryAfter: Number.isFinite(retrySeconds) && retrySeconds > 0 ? retrySeconds : retryAfter }
+          ? {
+              retryAfter:
+                Number.isFinite(retrySeconds) && retrySeconds > 0 ? retrySeconds : retryAfter,
+            }
           : undefined
       );
     }
@@ -511,6 +686,7 @@ export async function handleSystemOneProxy(options: SystemOneProxyOptions): Prom
       startTime,
     });
   } catch (err) {
+    if (options.signal?.aborted) return errorResponse(499, "System One request aborted by caller");
     const raw = err instanceof Error ? err.message : String(err);
     const message = safeErrorText(raw, options);
     return errorResponse(500, `System One request failed: ${message}`);
