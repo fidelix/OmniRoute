@@ -1,9 +1,16 @@
-/** DBolt fork: exercises the real route, SQLite combo/key policies and credential selector; only vendor HTTP is scripted. Remade for the upstream shared systemone route (handler body is {model,state,questions}; catalog rows carry "decisions" endpoints). */
+/** Real System One route and SQLite combo/key policies; vendor HTTP is scripted. */
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+
+const comboExample = JSON.parse(
+  fs.readFileSync(
+    new URL("../../examples/quickstart/decisions-combo.json", import.meta.url),
+    "utf8"
+  )
+);
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "systemone-combo-"));
 process.env.DATA_DIR = dir;
 process.env.API_KEY_SECRET = "systemone-combo-test-secret";
@@ -19,9 +26,19 @@ const { GET } = await import("../../src/app/api/v1/systemone/models/route.ts");
 setRateLimiterTestMode(true);
 const originalFetch = globalThis.fetch;
 const FREE = "opencode-systemone/jev-1.13-free";
+const GO = "opencode-go/jev-1.14";
 const PAID = "command-code/typesafe/jev";
+const GEMINI = "gemini/gemini-decision-1";
+const ORDER = [FREE, GO, PAID, GEMINI];
+const URLS = [
+  "https://opencode.ai/inference/systemone/v1/systemone",
+  "https://opencode.ai/zen/go/v1/systemone",
+  "https://api.commandcode.ai/provider/v1/systemone",
+  "https://generativelanguage.googleapis.com/v1beta/decisions",
+];
+const UPSTREAM_MODELS = ["jev-1.13-free", "jev-1.14", "typesafe/jev", "gemini-decision-1"];
 const BODY = {
-  model: "jev",
+  model: "decisions",
   state: "Customer charged twice",
   questions: {
     team: {
@@ -41,11 +58,13 @@ const ANSWERS = {
 };
 type Call = { url: string; headers: Headers; body: Record<string, unknown> };
 let calls: Call[] = [];
-let paidId = "";
-function script(reply: (call: Call) => Response) {
+const connectionIds: string[] = [];
+const { updatePricing } = await import("../../src/lib/db/settings/pricing.ts");
+const { createComboSchema } = await import("../../src/shared/validation/schemas/combo.ts");
+function script(reply: (call: Call, init: RequestInit) => Response | Promise<Response>) {
   calls = [];
   globalThis.fetch = (async (input: unknown, init: RequestInit = {}) => {
-    if (init.method !== "POST" || !String(input).endsWith("/systemone"))
+    if (init.method !== "POST" || !URLS.includes(String(input)))
       return Response.json({ error: "No quota probe fixture" }, { status: 503 });
     const call = {
       url: String(input),
@@ -53,7 +72,7 @@ function script(reply: (call: Call) => Response) {
       body: JSON.parse(String(init.body)),
     };
     calls.push(call);
-    return reply(call);
+    return reply(call, init);
   }) as typeof fetch;
 }
 function success(call: Call) {
@@ -63,7 +82,7 @@ function success(call: Call) {
     usage: { input_tokens: 1000, output_tokens: 0 },
   });
 }
-function request(key?: string, signal?: AbortSignal, body = BODY) {
+function request(key?: string, signal?: AbortSignal, body: unknown = BODY) {
   return new Request("http://localhost/v1/systemone", {
     method: "POST",
     headers: {
@@ -76,33 +95,49 @@ function request(key?: string, signal?: AbortSignal, body = BODY) {
 }
 test.before(async () => {
   await core.ensureDbInitialized();
-  paidId = String(
-    (
-      await providers.createProviderConnection({
-        provider: "command-code",
-        name: "Paid Jev",
-        apiKey: "cc-test-key",
-        isActive: true,
-      })
-    ).id
+  for (const [provider, apiKey] of [
+    ["opencode-go", "go-test-key"],
+    ["command-code", "cc-test-key"],
+    ["gemini", "gemini-test-key"],
+  ]) {
+    const connection = await providers.createProviderConnection({
+      provider,
+      name: provider,
+      apiKey,
+      isActive: true,
+    });
+    assert.ok(connection);
+    connectionIds.push(String(connection.id));
+  }
+  await updatePricing({ gemini: { "gemini-decision-1": { input: 0.5, output: 2 } } });
+  const combo = createComboSchema.parse(comboExample);
+  assert.equal(combo.name, "decisions");
+  assert.equal(combo.strategy, "fill-first");
+  assert.deepEqual(
+    combo.models,
+    ORDER.map((model) => ({ kind: "model", model, weight: 0 }))
   );
-  await combos.createCombo({
-    name: "jev",
-    strategy: "fill-first",
-    models: [{ model: FREE }, { model: PAID }],
-    config: { maxRetries: 0, disableSessionStickiness: true },
-  });
+  await combos.createCombo(combo);
+  for (const model of ["openrouter/openai/gpt-4o", "ollama-local/llama3", "opencode-go/glm-5.2"]) {
+    await combos.createCombo({
+      name: `chat-${model.split("/")[0]}`,
+      strategy: "fill-first",
+      models: [{ model }],
+    });
+  }
 });
 test.beforeEach(async (t) => {
+  assert.ok("mock" in t);
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-21T18:00:00Z") });
   clearAllModelLockouts();
-  clearProviderFailure("opencode-systemone");
-  clearProviderFailure("command-code");
-  await providers.updateProviderConnection(paidId, {
-    isActive: true,
-    testStatus: "active",
-    rateLimitedUntil: null,
-  });
+  for (const model of ORDER) clearProviderFailure(model.split("/")[0]);
+  for (const id of connectionIds) {
+    await providers.updateProviderConnection(id, {
+      isActive: true,
+      testStatus: "active",
+      rateLimitedUntil: null,
+    });
+  }
 });
 test.afterEach(() => {
   globalThis.fetch = originalFetch;
@@ -120,32 +155,45 @@ test("fill-first returns actual free Jev answers, no paid call or Authorization,
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, "https://opencode.ai/inference/systemone/v1/systemone");
   assert.equal(calls[0].headers.get("authorization"), null);
-  assert.deepEqual(calls[0].body, { model: "jev-1.13-free", state: BODY.state, questions: BODY.questions });
+  assert.deepEqual(calls[0].body, {
+    model: "jev-1.13-free",
+    state: BODY.state,
+    questions: BODY.questions,
+  });
   assert.equal(Number(response.headers.get("X-OmniRoute-Response-Cost")), 0);
 });
 for (const failure of ["503", "429", "malformed"] as const) {
-  test(`free ${failure} fails over to CommandCode with native envelope and persists known provider cost`, async () => {
-    script((call) =>
-      call.url.includes("opencode.ai")
-        ? failure === "malformed"
-          ? Response.json({ unexpected: true })
+  test(`free ${failure} tries Go before CommandCode and persists the winning cost`, async () => {
+    script((call) => {
+      if (call.url === URLS[0]) {
+        return failure === "malformed"
+          ? Response.json({ answers: [] })
           : Response.json(
               { error: "Free unavailable" },
               { status: Number(failure), headers: { "retry-after": "30" } }
-            )
-        : success(call)
-    );
+            );
+      }
+      if (call.url === URLS[1]) return Response.json({ error: "Go unavailable" }, { status: 503 });
+      return success(call);
+    });
     const response = await POST(request());
     assert.equal(response.status, 200, await response.clone().text());
     const payload = await response.json();
     assert.deepEqual(payload.answers, ANSWERS, JSON.stringify(payload));
     assert.deepEqual(
       calls.map((call) => call.body.model),
-      ["jev-1.13-free", "typesafe/jev"]
+      UPSTREAM_MODELS.slice(0, 3)
     );
-    assert.equal(calls[1].url, "https://api.commandcode.ai/provider/v1/systemone");
-    assert.equal(calls[1].headers.get("authorization"), "Bearer cc-test-key");
-    assert.deepEqual(calls[1].body, { model: "typesafe/jev", state: BODY.state, questions: BODY.questions });
+    assert.deepEqual(
+      calls.map((call) => call.url),
+      URLS.slice(0, 3)
+    );
+    assert.equal(calls[2].headers.get("authorization"), "Bearer cc-test-key");
+    assert.deepEqual(calls[2].body, {
+      model: "typesafe/jev",
+      state: BODY.state,
+      questions: BODY.questions,
+    });
     assert.equal(response.headers.get("X-OmniRoute-Provider"), "cmd");
     assert.ok(
       Math.abs(Number(response.headers.get("X-OmniRoute-Response-Cost")) - 0.00004) < 1e-12
@@ -167,10 +215,213 @@ for (const failure of ["503", "429", "malformed"] as const) {
     assert.equal(row.tokens_in, 1000);
   });
 }
+test("free quota exhaustion stops at Go when it answers a normal System One request", async () => {
+  script((call) =>
+    call.url === URLS[0]
+      ? Response.json({ error: "Quota exhausted" }, { status: 429 })
+      : success(call)
+  );
+  const response = await POST(request());
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.deepEqual(
+    calls.map((call) => call.url),
+    URLS.slice(0, 2)
+  );
+  assert.equal(calls[1].headers.get("authorization"), "Bearer go-test-key");
+  assert.deepEqual(calls[1].body, {
+    model: "jev-1.14",
+    state: BODY.state,
+    questions: BODY.questions,
+  });
+  assert.deepEqual(await response.json(), {
+    model: "jev-1.14",
+    answers: ANSWERS,
+    usage: { input_tokens: 1000, output_tokens: 0, cost: 0 },
+  });
+});
+
+test("decisions reaches Gemini last, maps state to input and uses the configured model price", async () => {
+  script((call) => {
+    switch (call.url) {
+      case URLS[0]:
+        return Response.json({ error: "Quota exhausted" }, { status: 429 });
+      case URLS[1]:
+        return Response.json({ error: "Unavailable" }, { status: 503 });
+      case URLS[2]:
+        return Response.json({ answers: {} });
+      default:
+        return Response.json({
+          model: "models/gemini-decision-1",
+          answers: ANSWERS,
+          usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 10 },
+        });
+    }
+  });
+  const state = { messages: [{ role: "user", content: BODY.state }] };
+  const response = await POST(request(undefined, undefined, { ...BODY, state, input: "ignored" }));
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.deepEqual(
+    calls.map((call) => call.url),
+    URLS
+  );
+  assert.deepEqual(
+    calls.map((call) => call.body.model),
+    UPSTREAM_MODELS
+  );
+  assert.equal(calls[3].headers.get("x-goog-api-key"), "gemini-test-key");
+  assert.equal(calls[3].headers.get("authorization"), null);
+  assert.deepEqual(calls[3].body, {
+    model: "gemini-decision-1",
+    input: state,
+    questions: BODY.questions,
+  });
+  assert.equal(response.headers.get("X-OmniRoute-Provider"), "gemini");
+  assert.ok(Math.abs(Number(response.headers.get("X-OmniRoute-Response-Cost")) - 0.00052) < 1e-12);
+  const payload = await response.json();
+  assert.equal(payload.model, "gemini-decision-1");
+  assert.deepEqual(payload.answers, ANSWERS);
+  assert.equal(payload.usage.input_tokens, 1000);
+  assert.equal(payload.usage.output_tokens, 10);
+});
+
+test("Go accepts unlisted native model ids", async () => {
+  script(success);
+  for (const id of ["jev-latest", "jev-1.15", "other-decision-v2"]) {
+    const response = await POST(
+      request(undefined, undefined, { ...BODY, model: `opencode-go/${id}` })
+    );
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(calls.at(-1)?.url, URLS[1]);
+    assert.deepEqual(calls.at(-1)?.body, {
+      model: id,
+      state: BODY.state,
+      questions: BODY.questions,
+    });
+  }
+});
+
+test("direct Gemini sends a string input and honors upstream cost", async () => {
+  const usage = { input_tokens: 123, output_tokens: 1, cost: 0.02 };
+  script(() => Response.json({ answers: ANSWERS, usage }));
+  const response = await POST(request(undefined, undefined, { ...BODY, model: GEMINI }));
+  assert.equal(response.status, 200);
+  assert.deepEqual(
+    calls.map((call) => call.url),
+    [URLS[3]]
+  );
+  assert.deepEqual(calls[0].body, {
+    model: UPSTREAM_MODELS[3],
+    input: BODY.state,
+    questions: BODY.questions,
+  });
+  assert.deepEqual(await response.json(), { model: UPSTREAM_MODELS[3], answers: ANSWERS, usage });
+});
+
+test("direct Go and Gemini redact upstream errors and preserve Retry-After", async () => {
+  for (const [model, key] of [
+    [GO, "go-test-key"],
+    [GEMINI, "gemini-test-key"],
+  ]) {
+    script(() =>
+      Response.json(
+        { error: { message: `Quota exhausted: ${key}` } },
+        { status: 429, headers: { "Retry-After": "30" } }
+      )
+    );
+    const response = await POST(request(undefined, undefined, { ...BODY, model }));
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get("Retry-After"), "30");
+    assert.ok(!(await response.text()).includes(key));
+  }
+});
+
+test("a missing Go connection skips to CommandCode without attempting Gemini", async () => {
+  await providers.updateProviderConnection(connectionIds[0], { isActive: false });
+  script((call) =>
+    call.url === URLS[0] ? Response.json({ error: "Busy" }, { status: 503 }) : success(call)
+  );
+  const response = await POST(request());
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.deepEqual(
+    calls.map((call) => call.url),
+    [URLS[0], URLS[2]]
+  );
+});
+
+test(
+  "a timed-out free attempt is aborted before Go and the next request starts free",
+  { timeout: 6000 },
+  async () => {
+    let aborted = false;
+    script((call, init) => {
+      if (call.url !== URLS[0]) {
+        assert.ok(aborted);
+        return success(call);
+      }
+      return new Promise<Response>((_, reject) => {
+        init.signal?.addEventListener(
+          "abort",
+          () => {
+            aborted = true;
+            reject(init.signal?.reason);
+          },
+          { once: true }
+        );
+      });
+    });
+    const response = await POST(request());
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual(
+      calls.map((call) => call.url),
+      URLS.slice(0, 2)
+    );
+    script(success);
+    assert.equal((await POST(request())).status, 200);
+    assert.deepEqual(
+      calls.map((call) => call.url),
+      [URLS[0]]
+    );
+  }
+);
+
+test("missing, mismatched and incomplete answers cannot win a decision", async () => {
+  script((call) => {
+    if (call.url === URLS[0]) return Response.json({ answers: { other: ANSWERS.team } });
+    if (call.url === URLS[1])
+      return Response.json({ answers: { team: { type: "score", score: 0.4 } } });
+    if (call.url === URLS[2]) return Response.json({ answers: { team: { type: "choice" } } });
+    return Response.json({ error: "No decision", answers: ANSWERS });
+  });
+  const response = await POST(request());
+  assert.ok(response.status >= 500, await response.clone().text());
+  assert.deepEqual(
+    calls.map((call) => call.url),
+    URLS
+  );
+});
+
+test("invalid JSON and invalid state or questions are rejected before any vendor call", async () => {
+  script(success);
+  const invalidJson = new Request("http://localhost/v1/systemone", { method: "POST", body: "{" });
+  for (const req of [
+    invalidJson,
+    request(undefined, undefined, { ...BODY, state: [] }),
+    request(undefined, undefined, { ...BODY, questions: [] }),
+    request(undefined, undefined, { ...BODY, questions: {} }),
+    request(undefined, undefined, { ...BODY, questions: { team: null } }),
+    ...["gemini/gemini-2.5-flash", "opencode-go/", "opencode-go/../bad", "opencode-go/bad id"].map(
+      (model) => request(undefined, undefined, { ...BODY, model })
+    ),
+  ]) {
+    assert.equal((await POST(req)).status, 400);
+  }
+  assert.equal(calls.length, 0);
+});
+
 test("connection allowlist skips anonymous free target and serves paid; denied combo makes no vendor call", async () => {
   const allowed = await keys.createApiKey("Paid only", "paid-only-machine");
   await keys.updateApiKeyPermissions(allowed.id, {
-    allowedConnections: [paidId],
+    allowedConnections: [connectionIds[1]],
     allowedEndpoints: ["decisions"],
   });
   script(success);
@@ -190,22 +441,44 @@ test("connection allowlist skips anonymous free target and serves paid; denied c
   assert.equal((await POST(request(denied.key))).status, 403);
   assert.equal(calls.length, 0);
 });
-test("both targets rate limited return 429 with Retry-After without repeating either target", async () => {
+test("all four targets rate limited return 429 with Retry-After without repeats", async () => {
   script(() =>
     Response.json({ error: "Quota exhausted" }, { status: 429, headers: { "retry-after": "60" } })
   );
   const response = await POST(request());
   assert.equal(response.status, 429, await response.clone().text());
-  assert.ok(Number(response.headers.get("Retry-After")) > 0, `headers=${JSON.stringify(Object.fromEntries(response.headers))} body=${await response.clone().text()}`);
-  assert.equal(calls.length, 2);
+  assert.ok(
+    Number(response.headers.get("Retry-After")) > 0,
+    `headers=${JSON.stringify(Object.fromEntries(response.headers))} body=${await response.clone().text()}`
+  );
+  assert.deepEqual(
+    calls.map((call) => call.url),
+    URLS
+  );
 });
-test("already aborted request never calls either vendor", async () => {
+test("already aborted request never calls a vendor", async () => {
   script(success);
   const controller = new AbortController();
   controller.abort();
   const response = await POST(request(undefined, controller.signal));
   assert.equal(response.status, 499);
   assert.equal(calls.length, 0);
+});
+test("cancelling in flight aborts the upstream request without a paid fallback", async () => {
+  const controller = new AbortController();
+  let aborted = false;
+  script((_call, init) => {
+    controller.abort();
+    aborted = init.signal?.aborted === true;
+    throw new DOMException("Cancelled", "AbortError");
+  });
+  const response = await POST(request(undefined, controller.signal));
+  assert.equal(aborted, true);
+  assert.equal(response.status, 499);
+  assert.deepEqual(
+    calls.map((call) => call.url),
+    [URLS[0]]
+  );
 });
 test("System One catalog advertises free, paid and decision combo without vendor catalog requests", async () => {
   script(() => {
@@ -214,8 +487,14 @@ test("System One catalog advertises free, paid and decision combo without vendor
   const response = await GET(new Request("http://localhost/v1/systemone/models"));
   assert.equal(response.status, 200);
   const rows = (await response.json()).data;
-  assert.ok(rows.some((row: { id: string }) => row.id === FREE));
-  assert.ok(rows.some((row: { id: string }) => row.id === PAID));
+  assert.deepEqual(
+    rows.filter((row: { id: string }) => row.id.startsWith("chat-")),
+    []
+  );
+  for (const id of [...ORDER, BODY.model]) {
+    assert.equal(rows.find((row: { id: string }) => row.id === id)?.api_format, "systemone", id);
+  }
+  assert.equal(calls.length, 0);
   assert.ok(
     rows.every(
       (row: { supported_endpoints?: string[] }) =>
