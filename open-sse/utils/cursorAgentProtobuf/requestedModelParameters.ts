@@ -13,13 +13,42 @@ type CursorRequestedModel = {
   parameters: Array<{ id: string; value: string }>;
 };
 
-/** Add explicit client effort only where the model family has a verified parameter id. */
+/** Effort control a Cursor model declares in AvailableModels.parameterDefinitions. */
+export type CursorEffortParameter = { id: string; values?: readonly string[] };
+
+/** Parameter ids Cursor uses for an effort control, depending on the model. */
+export const CURSOR_EFFORT_PARAMETER_IDS = ["effort", "reasoning", "reasoning_effort"] as const;
+
+// Without a synced catalog: Cursor names the control `reasoning_effort` for
+// these families, and rejects a request that sends it as `effort`.
+const CURSOR_REASONING_EFFORT_FALLBACK = /^(?:claude-sonnet-5-5|(?:cursor-)?grok-4\.7)(?:-|$)/;
+
+/**
+ * Add explicit client effort. The parameter id comes from the model's synced
+ * AvailableModels definition when there is one; otherwise only families with a
+ * verified id get the parameter.
+ */
 export function applyCursorReasoningEffort(
   requested: CursorRequestedModel,
-  effort: string | undefined
+  effort: string | undefined,
+  catalogParameter?: CursorEffortParameter
 ): CursorRequestedModel {
-  if (!effort || requested.parameters.some((p) => p.id === "effort" || p.id === "reasoning")) {
+  if (
+    !effort ||
+    requested.parameters.some((p) =>
+      CURSOR_EFFORT_PARAMETER_IDS.some((parameterId) => parameterId === p.id)
+    )
+  ) {
     return requested;
+  }
+  if (catalogParameter) {
+    if (catalogParameter.values?.length && !catalogParameter.values.includes(effort)) {
+      return requested;
+    }
+    return {
+      ...requested,
+      parameters: [...requested.parameters, { id: catalogParameter.id, value: effort }],
+    };
   }
   const id = requested.modelId;
   const isGrok = id.startsWith("grok-") || id.startsWith("cursor-grok-");
@@ -51,7 +80,17 @@ export function applyCursorReasoningEffort(
   }
   return {
     ...requested,
-    parameters: [...requested.parameters, { id: isGpt ? "reasoning" : "effort", value: effort }],
+    parameters: [
+      ...requested.parameters,
+      {
+        id: isGpt
+          ? "reasoning"
+          : CURSOR_REASONING_EFFORT_FALLBACK.test(id)
+            ? "reasoning_effort"
+            : "effort",
+        value: effort,
+      },
+    ],
   };
 }
 
