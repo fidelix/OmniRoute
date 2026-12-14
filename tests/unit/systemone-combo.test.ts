@@ -143,9 +143,14 @@ test.beforeEach(async (t) => {
 test.afterEach(() => {
   globalThis.fetch = originalFetch;
 });
-test.after(() => {
-  core.resetDbInstance();
-  fs.rmSync(dir, { recursive: true, force: true });
+test.after(async () => {
+  const { closeCallLogSaves } = await import("../../src/lib/usage/callLogs.ts");
+  try {
+    await closeCallLogSaves();
+  } finally {
+    core.resetDbInstance();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("fill-first returns actual free Jev answers, no paid call or Authorization, zero cost", async () => {
@@ -621,6 +626,8 @@ if (process.env.SYSTEMONE_SDK_CONTRACT === "1") {
     assert.deepEqual(result.answers.policy, answer);
     assert.deepEqual(result.answers[id].probabilities, answers[id].probabilities);
     assert.deepEqual(result.usage, { inputTokens: 17, outputTokens: 0 });
+    assert.equal(result.response.headers["x-omniroute-tokens-in"], "17");
+    assert.equal(result.response.headers["x-omniroute-tokens-out"], "0");
     assert.deepEqual(result.providerMetadata.typesafe.confidence, { [id]: 0.72 });
 
     script(() => Response.json({ answers }));
