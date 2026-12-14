@@ -1,0 +1,154 @@
+# DBolt fork-only image build. Lives alone on branch ci/dbolt-image-cd46c68b; builds one exact
+# revision into one new immutable tag under ghcr.io/fidelix/omniroute. Never touches upstream.
+name: dbolt image cd46c68b
+
+on:
+  push:
+    branches: [ci/dbolt-image-cd46c68b]
+
+permissions: {}
+
+concurrency:
+  group: dbolt-image-cd46c68b
+  cancel-in-progress: false
+
+env:
+  REV: cd46c68b13bc2b46c99c00bfb458f7d837d3995a
+  REPO: fidelix/omniroute
+  IMAGE: ghcr.io/fidelix/omniroute
+  TAG: 3.8.56-jev-20261214-decisions-cursorusage2-cd46c68b13bc
+
+jobs:
+  publish:
+    if: github.repository == 'fidelix/OmniRoute' && github.ref == 'refs/heads/ci/dbolt-image-cd46c68b'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Runner capacity
+        run: |
+          nproc
+          free -g
+          df -h /
+          test "$(nproc)" -ge 4
+          test "$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)" -ge 15
+
+      - name: Free hosted runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/lib/android
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: fidelix/OmniRoute
+          ref: ${{ env.REV }}
+          fetch-depth: 1
+          persist-credentials: false
+          path: src
+
+      - name: Exact revision
+        run: test "$(git -C src rev-parse HEAD)" = "$REV"
+
+      - name: Package write permission and unused tag (before the long build)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          reg=$(curl -fsS -u "${GITHUB_ACTOR}:${GH_TOKEN}" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:${REPO}:pull,push" | jq -r .token)
+          echo "::add-mask::$reg"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -I -H "Authorization: Bearer $reg" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json' \
+            "https://ghcr.io/v2/${REPO}/manifests/${TAG}")
+          echo "tag lookup HTTP $code"
+          [ "$code" = 404 ] || { echo "::error::tag ${TAG} exists or lookup failed (HTTP $code); refusing to build"; exit 1; }
+          loc=$(curl -s -D - -o /dev/null -X POST -H "Authorization: Bearer $reg" \
+            "https://ghcr.io/v2/${REPO}/blobs/uploads/" | tr -d '\r')
+          status=$(printf '%s\n' "$loc" | awk 'NR==1{print $2}')
+          echo "upload probe HTTP $status"
+          [ "$status" = 202 ] || { echo "::error::GITHUB_TOKEN cannot write ${REPO} (HTTP $status)"; exit 1; }
+          url=$(printf '%s\n' "$loc" | awk 'tolower($1)=="location:"{print $2}')
+          case "$url" in http*) ;; *) url="https://ghcr.io$url";; esac
+          curl -s -o /dev/null -X DELETE -H "Authorization: Bearer $reg" "$url" || true
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build and push (BUILD.md parameters)
+        id: build
+        run: |
+          set -euo pipefail
+          docker buildx build src \
+            --platform linux/amd64 \
+            --target runner-web \
+            --build-arg OMNIROUTE_BUILD_MEMORY_MB=12288 \
+            --label "org.opencontainers.image.revision=${REV}" \
+            --label "org.opencontainers.image.version=${TAG}" \
+            --provenance=mode=min \
+            --tag "${IMAGE}:${TAG}" \
+            --metadata-file meta.json \
+            --push \
+            --progress=plain
+          digest=$(jq -r '."containerimage.digest"' meta.json)
+          case "$digest" in sha256:*) ;; *) echo "::error::no digest"; exit 1;; esac
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "index digest: $digest"
+
+  verify:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      packages: read
+    env:
+      DIGEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Manifests, digest and revision
+        run: |
+          set -euo pipefail
+          ref="${IMAGE}@${DIGEST}"
+          docker buildx imagetools inspect --raw "$ref" > index.json
+          jq -r '.mediaType' index.json
+          tagdig=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "tag -> $tagdig"; test "$tagdig" = "$DIGEST"
+          amd=$(jq -r '.manifests[] | select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest' index.json)
+          echo "linux/amd64 manifest: $amd"; case "$amd" in sha256:*) ;; *) exit 1;; esac
+          docker pull -q "$ref"
+          docker image inspect "$ref" --format 'config={{.Id}} arch={{.Architecture}} revision={{index .Config.Labels "org.opencontainers.image.revision"}}'
+          test "$(docker image inspect "$ref" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$REV"
+          test "$(docker image inspect "$ref" --format '{{.Architecture}}')" = amd64
+
+      - name: Offline smoke (no network, ephemeral data, no keys)
+        run: |
+          set -euo pipefail
+          ref="${IMAGE}@${DIGEST}"
+          docker run -d --name smoke --network none --memory 4g --memory-swap 4g --pids-limit 1024 \
+            --tmpfs /app/data:rw,size=1g,mode=1777 "$ref" >/dev/null
+          probe='const p=process.argv[1];fetch("http://127.0.0.1:20128"+p,{redirect:"manual",signal:AbortSignal.timeout(3000)}).then(r=>{console.log(r.status)}).catch(()=>{console.log("ERR")})'
+          code=ERR
+          for i in $(seq 1 100); do
+            docker inspect -f '{{.State.Running}}' smoke | grep -q true || { docker logs --tail 50 smoke; exit 1; }
+            code=$(docker exec smoke node -e "$probe" /healthz || echo ERR)
+            [ "$code" = 200 ] && break
+            timeout 3 docker wait smoke >/dev/null 2>&1 || true
+          done
+          echo "/healthz $code"; test "$code" = 200
+          models=$(docker exec smoke node -e "$probe" /v1/models)
+          echo "/v1/models anonymous $models"; test "$models" = 401
+          docker inspect -f 'restarts={{.RestartCount}} oom={{.State.OOMKilled}}' smoke
+          docker rm -f smoke >/dev/null
