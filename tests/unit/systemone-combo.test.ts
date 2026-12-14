@@ -241,6 +241,29 @@ test("free quota exhaustion stops at Go when it answers a normal System One requ
   });
 });
 
+test("decision token headers match only the winning usage after failover", async () => {
+  const usage = { input_tokens: 23, output_tokens: 4 };
+  script((call) =>
+    call.url === URLS[0]
+      ? Response.json({ answers: ANSWERS, usage: { input_tokens: 91 } })
+      : Response.json({ answers: ANSWERS, usage: { ...usage, prompt_tokens: 99 } })
+  );
+  const response = await POST(request());
+  assert.equal(response.status, 200);
+  assert.deepEqual(
+    calls.map((call) => call.url),
+    URLS.slice(0, 2)
+  );
+  const payload = await response.json();
+  assert.equal(payload.usage.input_tokens, usage.input_tokens);
+  assert.equal(payload.usage.output_tokens, usage.output_tokens);
+  assert.equal(response.headers.get("X-OmniRoute-Model"), UPSTREAM_MODELS[1]);
+  assert.deepEqual(
+    [response.headers.get("X-OmniRoute-Tokens-In"), response.headers.get("X-OmniRoute-Tokens-Out")],
+    [String(usage.input_tokens), String(usage.output_tokens)]
+  );
+});
+
 test("decisions reaches Gemini last, maps state to input and uses the configured model price", async () => {
   script((call) => {
     switch (call.url) {

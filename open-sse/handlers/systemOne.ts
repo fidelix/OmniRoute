@@ -105,6 +105,7 @@ function buildSuccessResponse(
   attachOmniRouteMetaHeaders(headers, {
     provider: meta.provider,
     model: meta.model,
+    usage: { input: parsed?.usage?.input_tokens, output: parsed?.usage?.output_tokens },
     costUsd: typeof meta.cost === "number" ? meta.cost : 0,
     latencyMs: Date.now() - meta.startTime,
     requestId: generateRequestId(),
