@@ -535,7 +535,8 @@ export const v1SystemOneSchema = z
   .object({
     model: modelIdSchema.optional(),
     state: z.union([nonEmptyStringSchema, z.record(z.string(), z.unknown())]),
-    questions: z.record(z.string().min(1), z.unknown()),
+    // Backend-specific question fields stay opaque, but every question is an object.
+    questions: z.record(z.string().min(1), z.record(z.string(), z.unknown())),
   })
   .catchall(z.unknown())
   .superRefine((value, ctx) => {

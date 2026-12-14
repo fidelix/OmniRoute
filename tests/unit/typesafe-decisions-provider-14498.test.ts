@@ -33,11 +33,29 @@ test("TypeSafe cannot fall through to the default chat executor", async () => {
 });
 
 test("decisions-only provider set contains the native System One provider ids", () => {
-  assert.deepEqual([...DECISIONS_ONLY_PROVIDER_IDS], [TYPESAFE_SYSTEMONE_PROVIDER_ID, "subq"]);
+  assert.deepEqual(
+    DECISIONS_ONLY_PROVIDER_IDS,
+    new Set([TYPESAFE_SYSTEMONE_PROVIDER_ID, "subq", "opencode-systemone"])
+  );
   assert.equal(isDecisionsOnlyProvider(" TypeSafe "), true);
   assert.equal(isDecisionsOnlyProvider("openai"), false);
   assert.equal(isDecisionsOnlyProvider(null), false);
   assert.equal(isDecisionsOnlyProvider(undefined), false);
+});
+
+test("mixed providers keep chat models selectable alongside their decisions models", () => {
+  for (const [provider, decision, chat] of [
+    ["opencode-go", "jev-1.14", "glm-5.2"],
+    ["opencode-go", "jev-1.15", "glm-5.2"],
+    ["command-code", "typesafe/jev", "claude-opus-4-7"],
+    ["gemini", "gemini-decision-1", "gemini-2.5-flash"],
+  ]) {
+    assert.equal(isDecisionsOnlyProvider(provider), false);
+    for (const id of [decision, `${provider}/${decision}`]) {
+      assert.equal(getModelEndpointDecision(provider, id, ["chat"]).chatSelectable, false, id);
+    }
+    assert.equal(getModelEndpointDecision(provider, chat, ["chat"]).chatSelectable, true, chat);
+  }
 });
 
 test("TypeSafe models are never chat-selectable, even with a stored chat default", () => {

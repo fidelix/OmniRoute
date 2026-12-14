@@ -25,8 +25,10 @@ import {
 } from "@/lib/usage/callLogApiKeyContext";
 import { recordSpecialtyRequestUsage } from "@/lib/usage/specialtyRequestAccounting";
 import {
+  createComboTargetKeyGate,
   isKeyScopeBlockedCredentials,
   keyScopeBlockedResponse,
+  narrowConnectionScope,
   resolveKeyConnectionScope,
 } from "@/sse/services/keyConnectionScope";
 import { v1SystemOneSchema } from "@/shared/validation/schemas";
@@ -131,7 +133,7 @@ async function resolveEnabledTarget(
         HTTP_STATUS.BAD_REQUEST,
         `Unknown decisions model: ${model ?? "(missing)"}. Use "typesafe/<model>", ` +
           `a bare jev-* alias, "openrouter/<vendor>/<model>" for OpenRouter-hosted decisions models, ` +
-          `"subq/subq-snap-preview" for SubQ Decisions, ` +
+          `"opencode-go/<model>", "gemini/gemini-decision-1", "subq/subq-snap-preview" for SubQ Decisions, ` +
           `"cloudflare-ai/<jev|clef|clef-flash>" for Cloudflare Workers AI ` +
           `(needs the SYSTEMONE_CLOUDFLARE_BACKEND_ENABLED feature flag), ` +
           `or "ollama-local/<model>" for a local Ollama ` +
@@ -226,7 +228,7 @@ async function dispatchResolvedTarget(args: {
   allowedConnections: string[] | null;
   identity: DispatchIdentity;
   signal?: AbortSignal | null;
-  /** Combo attempts only: a 200 without a decisions `answers` object is a failed target, not a success. */
+  /** Combo attempts must answer every requested question before stopping failover. */
   validateAnswers?: boolean;
 }): Promise<Response> {
   const { target } = args;
@@ -250,16 +252,13 @@ async function dispatchResolvedTarget(args: {
   const credentials = await getProviderCredentialsWithQuotaPreflight(
     target.provider,
     null,
-    args.allowedConnections
+    args.allowedConnections,
+    target.upstreamModel
   );
   const keyless = target.backend === "opencode-systemone";
   if (!credentials && !keyless) {
     return (
-      (await lockedModelResponse(
-        target.provider,
-        target.upstreamModel,
-        args.allowedConnections
-      )) ??
+      (await lockedModelResponse(target.provider, target.upstreamModel, args.allowedConnections)) ??
       errorResponse(
         HTTP_STATUS.BAD_REQUEST,
         `No active credentials for provider: ${target.provider}`
@@ -277,10 +276,7 @@ async function dispatchResolvedTarget(args: {
 
   // The key-scope-blocked and all-rate-limited sentinels were refused above;
   // what is left is a real credential record (or none, for the keyless gateway).
-  const bound = bindConnectionUrl(
-    target,
-    (credentials ?? {}) as SystemOneCredentials
-  );
+  const bound = bindConnectionUrl(target, (credentials ?? {}) as SystemOneCredentials);
   if ("rejection" in bound) return bound.rejection;
 
   const response = await runWithCallLogApiKeyContext(args.identity, () =>
@@ -290,29 +286,12 @@ async function dispatchResolvedTarget(args: {
       body: args.body as Parameters<typeof handleSystemOneProxy>[0]["body"],
       credentials: (credentials ?? null) as SystemOneCredentials | null,
       requestedModel: args.model,
+      signal: args.signal,
+      validateAnswers: args.validateAnswers,
       recordUsage: (usage) =>
         recordSpecialtyRequestUsage({ ...args.identity, ...usage, endpoint: "/v1/systemone" }),
     })
   );
-  if (response.ok && args.validateAnswers) {
-    const shapeOk = await response
-      .clone()
-      .json()
-      .then(
-        (parsed: unknown) =>
-          !!parsed &&
-          typeof parsed === "object" &&
-          typeof (parsed as { answers?: unknown }).answers === "object" &&
-          (parsed as { answers?: unknown }).answers !== null,
-        () => false
-      );
-    if (!shapeOk) {
-      return errorResponse(
-        502,
-        "System One upstream returned a malformed decisions response"
-      );
-    }
-  }
   if (response.ok && credentials) {
     await clearRecoveredProviderState(credentials);
   }
@@ -358,6 +337,25 @@ async function dispatchForModelString(
   });
 }
 
+// A fill-first decision must not promote a previous winner above a cheaper
+// target, replay the set, or send a parallel or shadow request.
+function decisionComboConfig(strategy: string, value: unknown): Record<string, unknown> {
+  const config = value && typeof value === "object" ? { ...value } : {};
+  if (strategy !== "fill-first") return config;
+  return {
+    ...config,
+    disableSessionStickiness: true,
+    evalRouting: { enabled: false },
+    shadowRouting: { enabled: false },
+    hedging: false,
+    maxRetries: 0,
+    maxSetRetries: 0,
+    contextRequirements: { preferLargeContext: false },
+    compositeTiers: undefined,
+    nestedComboMode: "flatten",
+  };
+}
+
 async function postHandler(request: Request): Promise<Response> {
   let rawBody: unknown;
   try {
@@ -373,12 +371,12 @@ async function postHandler(request: Request): Promise<Response> {
   const body = validation.data;
   const model = typeof body.model === "string" ? body.model.trim() : undefined;
 
-  // DBolt fork: a fill-first/priority combo alias resolves through the combo
-  // attempt loop, so one decisions alias can try the keyless OpenCode Free
-  // gateway and fail over to CommandCode. Direct models keep the flow below.
+  // A configured fill-first/priority alias can fail over across decisions backends.
   const combo = model ? await getComboByName(model) : null;
-  if (combo) {
-    if (!["fill-first", "priority"].includes(combo.strategy ?? "priority")) {
+  if (combo && model) {
+    if (combo.isActive === false) return errorResponse(404, "System One combo is disabled");
+    const strategy = combo.strategy ?? "priority";
+    if (strategy !== "fill-first" && strategy !== "priority") {
       return errorResponse(
         HTTP_STATUS.BAD_REQUEST,
         "System One combos support fill-first or priority"
@@ -389,20 +387,34 @@ async function postHandler(request: Request): Promise<Response> {
     const scope = await resolveKeyConnectionScope(policy.apiKeyInfo);
     if (scope.rejection) return scope.rejection;
     const identity = toCallLogApiKeyContext(policy.apiKeyInfo);
+    const settings = await getCachedSettings();
     return handleComboChat({
-      body: { ...body, stream: false },
-      combo,
+      body: { model, stream: false },
+      combo: {
+        ...combo,
+        name: model,
+        models: Array.isArray(combo.models) ? combo.models : [],
+        strategy,
+        config: decisionComboConfig(strategy, combo.config),
+      },
       allCombos: await getCombos(),
-      settings: await getCachedSettings(),
+      settings:
+        strategy === "fill-first" ? { ...settings, promptCacheAffinityEnabled: false } : settings,
       log,
       signal: request.signal,
-      apiKeyAllowedConnections: policy.apiKeyInfo?.allowedConnections ?? null,
+      apiKeyAllowedConnections: scope.allowedConnections,
+      isModelAvailable: createComboTargetKeyGate(policy, model),
       handleSingleModel: async (_attemptBody, modelStr, target) =>
         dispatchForModelString(request, body, modelStr, {
-          allowedConnections: scope.allowedConnections,
-          connectionId: target?.connectionId ?? null,
+          allowedConnections: narrowConnectionScope(
+            scope.allowedConnections,
+            target && "allowedConnectionIds" in target ? target.allowedConnectionIds : null
+          ),
+          connectionId: target && "connectionId" in target ? target.connectionId : null,
           identity,
-          signal: target?.modelAbortSignal ?? request.signal,
+          signal: target?.modelAbortSignal
+            ? AbortSignal.any([request.signal, target.modelAbortSignal])
+            : request.signal,
         }),
     });
   }
