@@ -33,10 +33,13 @@ import {
   SUBQ_SYSTEMONE_MODEL,
   SUBQ_SYSTEMONE_PROVIDER_ID,
 } from "@omniroute/open-sse/config/providers/registry/subq/index.ts";
+import { isDecisionsOnlyProvider } from "@omniroute/open-sse/config/decisionsProviders.ts";
 import {
-  COMMAND_CODE_SYSTEMONE_PROVIDER_ID,
+  MIXED_PROVIDER_DECISION_MODELS,
   OPENCODE_SYSTEMONE_MODEL,
   OPENCODE_SYSTEMONE_PROVIDER_ID,
+  isMixedProviderDecisionModel,
+  resolveSystemOneTarget,
 } from "@omniroute/open-sse/config/systemOneRegistry.ts";
 import {
   getRegistryModelThinkingEfforts,
@@ -1230,7 +1233,23 @@ async function prepareCatalogBuild(
     );
     if (visibleTargets.length === 0) continue;
 
-    const comboMetadata = buildComboCatalogMetadata(combo, visibleTargets);
+    // A System One passthrough (e.g. openrouter/*) alone is not evidence
+    // that an operator's combo is decisions-only.
+    const isDecisionsCombo =
+      (combo.strategy == null ||
+        combo.strategy === "fill-first" ||
+        combo.strategy === "priority") &&
+      visibleTargets.every(({ modelStr }) => {
+        const target = modelStr && resolveSystemOneTarget(modelStr);
+        return (
+          target &&
+          (isDecisionsOnlyProvider(target.provider) ||
+            isMixedProviderDecisionModel(target.provider, target.upstreamModel))
+        );
+      });
+    const comboMetadata = isDecisionsCombo
+      ? { type: "decisions", api_format: "systemone", supported_endpoints: ["decisions"] }
+      : buildComboCatalogMetadata(combo, visibleTargets);
 
     savedComboNames.add(combo.name);
     // #13670 follow-up: advertise the combo's own description. Claude Code's
@@ -2030,10 +2049,7 @@ async function prepareCatalogBuild(
     });
   }
 
-  // DBolt fork static System One rows. The free OpenCode gateway is keyless
-  // (noauth fast-path in providerSupportsModel; no connection is required),
-  // and CommandCode's pinned Jev releases ride the provider's normal
-  // connection. Both are decisions-only and never join chat pickers.
+  // The free OpenCode gateway is keyless (noauth fast-path in providerSupportsModel).
   const { id: freeJevModel, name: freeJevModelName } = OPENCODE_SYSTEMONE_MODEL;
   const freeJevProvider = OPENCODE_SYSTEMONE_PROVIDER_ID;
   if (
@@ -2054,26 +2070,28 @@ async function prepareCatalogBuild(
       supported_endpoints: ["decisions"],
     });
   }
-  for (const ccJevModel of ["typesafe/jev", "typesafe/jev-1.14.0"]) {
+
+  // These specialty models are not in the mixed-use providers' chat lists.
+  for (const { provider, upstreamModel, name } of MIXED_PROVIDER_DECISION_MODELS) {
     if (
-      isProviderActive(COMMAND_CODE_SYSTEMONE_PROVIDER_ID) &&
-      providerSupportsModel(COMMAND_CODE_SYSTEMONE_PROVIDER_ID, ccJevModel) &&
-      !isModelHiddenBulk(COMMAND_CODE_SYSTEMONE_PROVIDER_ID, ccJevModel, null, "decisions") &&
-      !shouldHidePaid(COMMAND_CODE_SYSTEMONE_PROVIDER_ID, ccJevModel) &&
-      !shouldHideByExposure(COMMAND_CODE_SYSTEMONE_PROVIDER_ID, ccJevModel)
-    ) {
-      models.push({
-        id: `${COMMAND_CODE_SYSTEMONE_PROVIDER_ID}/${ccJevModel}`,
-        object: "model",
-        created: timestamp,
-        owned_by: COMMAND_CODE_SYSTEMONE_PROVIDER_ID,
-        root: ccJevModel,
-        name: ccJevModel === "typesafe/jev" ? "Jev (CommandCode)" : "Jev 1.14.0 (CommandCode)",
-        type: "decisions",
-        api_format: "systemone",
-        supported_endpoints: ["decisions"],
-      });
-    }
+      !isProviderActive(provider) ||
+      !providerSupportsModel(provider, upstreamModel) ||
+      isModelHiddenBulk(provider, upstreamModel, null, "decisions") ||
+      shouldHidePaid(provider, upstreamModel) ||
+      shouldHideByExposure(provider, upstreamModel)
+    )
+      continue;
+    models.push({
+      id: `${provider}/${upstreamModel}`,
+      object: "model",
+      created: timestamp,
+      owned_by: provider,
+      root: upstreamModel,
+      name,
+      type: "decisions",
+      api_format: "systemone",
+      supported_endpoints: ["decisions"],
+    });
   }
 
   // Add custom models (user-defined)

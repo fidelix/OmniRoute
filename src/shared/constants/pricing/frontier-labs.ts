@@ -35,6 +35,9 @@ export const DEFAULT_PRICING_FRONTIER = {
   openai: {
     "gpt-6.2-sol": withOpenAiLongContextTier(GPT_6_2_SOL_PRICING),
     "gpt-6.2-astra": withOpenAiLongContextTier(GPT_6_2_ASTRA_PRICING),
+    // Same Standard and >272K rates as GPT-6.2 Astra:
+    // https://developers.openai.com/api/docs/models/gpt-6.3-astra
+    "gpt-6.3-astra": withOpenAiLongContextTier(GPT_6_2_ASTRA_PRICING),
     // Rows below that OpenAI prices with a >272K long-context tier carry it via
     // withOpenAiLongContextTier (see shared-tiers.ts for the source).
     "gpt-6-astra": withOpenAiLongContextTier(GPT_6_ASTRA_PRICING),
