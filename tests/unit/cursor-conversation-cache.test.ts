@@ -303,6 +303,19 @@ test("a resumed segment reports its own prompt, not the run's turn_ended remaind
   assert.ok((usage.completion_tokens as number) < 3639);
 });
 
+test("a resumed segment without token_delta counts its tool call in completion_tokens", () => {
+  const ctx = newStreamCtx("composer-2.5", () => {});
+  ctx.priorReportedUsage = { prompt: 2200, completion: 165, cached: 1000, lastPrompt: 1200 };
+  ctx.toolCalls.push({ id: "call_1", name: "read_file", argumentsJson: '{"path":"src/index.ts"}' });
+  processFrame(
+    buildTurnEndedWithUsage({ input: 3500, output: 182, cacheRead: 2000 }),
+    ctx,
+    new Set()
+  );
+  const usage = buildCursorUsage(ctx, SAMPLE_BODY) as Record<string, number>;
+  assert.ok(usage.completion_tokens > 0);
+});
+
 test("a single-segment run still reports Cursor's metered counts", () => {
   const ctx = newStreamCtx("gpt-6.3-astra", () => {});
   processFrame(

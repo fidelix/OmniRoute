@@ -451,11 +451,16 @@ export function buildCursorUsage(ctx: StreamCtx, body: { messages?: ChatMessage[
     return addBufferToUsage(usage);
   }
   const promptTokens = estimateInputTokens(body);
+  // Tool calls live in ctx.toolCalls, not totalText (inline blocks are moved out).
+  const toolCallChars = ctx.toolCalls.reduce(
+    (sum, tc) => sum + tc.name.length + tc.argumentsJson.length,
+    0
+  );
   const completionTokens =
     metered?.outputTokens ??
     (ctx.tokenDelta > 0
       ? ctx.tokenDelta
-      : estimateOutputTokens(ctx.totalText.length + ctx.thinkingText.length));
+      : estimateOutputTokens(ctx.totalText.length + ctx.thinkingText.length + toolCallChars));
   const priorPrompt = ctx.priorReportedUsage?.lastPrompt ?? ctx.priorReportedUsage?.prompt ?? 0;
   const cachedTokens =
     metered?.cacheReadTokens ??
