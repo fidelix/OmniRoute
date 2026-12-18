@@ -1041,9 +1041,7 @@ export async function loadCursorWireCatalog(
       if (!model.effortParameterId) continue;
       effortParameters.set(model.id, {
         id: model.effortParameterId,
-        ...(model.supportedThinkingEfforts?.length
-          ? { values: model.supportedThinkingEfforts }
-          : {}),
+        ...(model.supportedThinkingEfforts ? { values: model.supportedThinkingEfforts } : {}),
       });
     }
     return { ids: new Set(models.map((model) => model.id)), effortParameters };

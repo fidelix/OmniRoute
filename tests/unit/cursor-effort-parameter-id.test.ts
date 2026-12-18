@@ -151,3 +151,44 @@ test("the run request carries RequestedModel without the ModelDetails envelope",
   );
   assert.ok(fields.find((field) => field.fieldNumber === 9));
 });
+
+test("an empty effort list forbids every tier while an omitted list is unrestricted", async () => {
+  for (const supportedThinkingEfforts of [[], undefined]) {
+    const modelId = "grok-4.7";
+    const { effortParameters } = await loadCursorWireCatalog("cursor", async () => ({
+      models: [{ id: modelId, effortParameterId: "reasoning_effort", supportedThinkingEfforts }],
+    }));
+    const payload = encodeAgentRunRequest({
+      modelId,
+      userText: "hi",
+      reasoningEffort: "high",
+      effortParameters,
+    });
+    assert.deepEqual(
+      requestedParameters(payload),
+      supportedThinkingEfforts ? [] : [{ id: "reasoning_effort", value: "high" }]
+    );
+  }
+});
+
+test("the Grok 4.7 max filter takes precedence over a synced max tier", () => {
+  const original = process.env.CURSOR_GROK_47_DROP_MAX_EFFORT;
+  try {
+    for (const enabled of [true, false]) {
+      process.env.CURSOR_GROK_47_DROP_MAX_EFFORT = String(enabled);
+      const payload = encodeAgentRunRequest({
+        modelId: "grok-4.7",
+        userText: "hi",
+        reasoningEffort: "max",
+        effortParameters: new Map([["grok-4.7", { id: "reasoning_effort", values: ["max"] }]]),
+      });
+      assert.deepEqual(
+        requestedParameters(payload),
+        enabled ? [] : [{ id: "reasoning_effort", value: "max" }]
+      );
+    }
+  } finally {
+    if (original === undefined) delete process.env.CURSOR_GROK_47_DROP_MAX_EFFORT;
+    else process.env.CURSOR_GROK_47_DROP_MAX_EFFORT = original;
+  }
+});

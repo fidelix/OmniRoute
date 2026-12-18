@@ -47,7 +47,7 @@ export function applyCursorReasoningEffort(
   ) {
     return requested;
   }
-  if (catalogParameter?.values?.length && !catalogParameter.values.includes(effort)) {
+  if (!allowsCursorEffort(requested.modelId, effort, catalogParameter?.values)) {
     return requested;
   }
   const id = catalogParameter
@@ -55,6 +55,16 @@ export function applyCursorReasoningEffort(
     : fallbackEffortParameterId(requested.modelId, effort);
   if (id === null) return requested;
   return { ...requested, parameters: [...requested.parameters, { id, value: effort }] };
+}
+
+function allowsCursorEffort(id: string, effort: string, values?: readonly string[]): boolean {
+  if (values && !values.includes(effort)) return false;
+  // The opt-in Grok 4.7 restriction also applies to synced catalogs.
+  return (
+    !GROK_47_ID_PATTERN.test(id) ||
+    GROK_47_EFFORTS.some((v) => v === effort) ||
+    !isCursorGrok47MaxEffortDropped()
+  );
 }
 
 function fallbackEffortParameterId(
@@ -66,19 +76,10 @@ function fallbackEffortParameterId(
     id.startsWith(prefix)
   );
   const isGpt = id.startsWith("gpt-5.");
-  // Opt-in (CURSOR_GROK_47_DROP_MAX_EFFORT): Grok 4.7 exposes exactly GROK_47_EFFORTS (no "max");
-  // 4.5/4.6 keep the generic tiers.
-  if (
-    GROK_47_ID_PATTERN.test(id) &&
-    !GROK_47_EFFORTS.some((v) => v === effort) &&
-    isCursorGrok47MaxEffortDropped()
-  ) {
-    return null;
-  }
   if (!(isGpt ? CURSOR_GPT_REASONING_LEVELS : CURSOR_EFFORT_SUFFIXES).some((v) => v === effort)) {
     return null;
   }
-  if (!isGrok && !isClaude && !isGpt) return null;
+  if (!isGrok && !isClaude && !isGpt && !CURSOR_REASONING_EFFORT_FALLBACK.test(id)) return null;
   // A live-catalog id can itself be a flattened tier: don't contradict it
   // with the SDK's default top-level reasoning_effort.
   if (
