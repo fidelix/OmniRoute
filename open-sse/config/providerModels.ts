@@ -372,7 +372,11 @@ function cheaperInferenceTargetFormat(alias: string, bareModelId: string): strin
 const OPENAI_RESPONSES_FAMILY = /^gpt-(?:[6-9]|5\.[6-9])(?:[.-]|$)/i;
 const OPENAI_NON_CHAT_MODEL = /(?:audio|realtime|transcribe|tts|image|search)/i;
 
-function uncataloguedIdTargetFormat(alias: string, bareModelId: string): string | null {
+function uncataloguedIdTargetFormat(
+  alias: string,
+  bareModelId: string,
+  customTargetFormat?: string
+): string | null {
   const baseFormat = effortBaseTargetFormat(alias, bareModelId);
   if (baseFormat) return baseFormat;
   // #22705: new GPT-6 and GPT-5.6+ chat ids can sync before their catalog rows land.
@@ -382,7 +386,7 @@ function uncataloguedIdTargetFormat(alias: string, bareModelId: string): string 
     OPENAI_RESPONSES_FAMILY.test(bareModelId) &&
     !OPENAI_NON_CHAT_MODEL.test(bareModelId)
   ) {
-    return "openai-responses";
+    return customTargetFormat === "openai" ? "openai" : "openai-responses";
   }
   return cheaperInferenceTargetFormat(alias, bareModelId);
 }
@@ -394,7 +398,11 @@ function uncataloguedIdTargetFormat(alias: string, bareModelId: string): string 
  */
 export const COPILOT_RESPONSES_ONLY_MODEL_ID = /codex|^mai-code-/i;
 
-export function getModelTargetFormat(aliasOrId: string, modelId: string): string | null {
+export function getModelTargetFormat(
+  aliasOrId: string,
+  modelId: string,
+  customTargetFormat?: string
+): string | null {
   // Accept either the public alias ("cmd") or the raw provider id ("command-code"),
   // mirroring getProviderModels (same pattern as #2798/#3870).
   const alias = PROVIDER_ID_TO_ALIAS[aliasOrId] || aliasOrId;
@@ -409,7 +417,7 @@ export function getModelTargetFormat(aliasOrId: string, modelId: string): string
   if (catalogFormat) return catalogFormat;
   const museFormat = museResponsesTargetFormat(alias, bareModelId);
   if (museFormat) return museFormat;
-  const uncataloguedFormat = uncataloguedIdTargetFormat(alias, bareModelId);
+  const uncataloguedFormat = uncataloguedIdTargetFormat(alias, bareModelId, customTargetFormat);
   if (uncataloguedFormat) return uncataloguedFormat;
   // #5842: OpenAI "*-pro" reasoning models (o1-pro, gpt-5.x-pro) are only served by
   // the native /v1/responses endpoint — /v1/chat/completions 404s ("only supported

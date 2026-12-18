@@ -128,9 +128,13 @@ function applyDothooshExecutionMetadata(
 
 function shouldSurfaceRequestTargetFormat(
   provider: string | null | undefined,
-  targetFormat: string
+  targetFormat: string,
+  customTargetFormat?: unknown
 ): boolean {
   switch (provider) {
+    // Preserve an explicit Chat choice when the executor rechecks the GPT family.
+    case "openai":
+      return targetFormat === FORMATS.OPENAI && customTargetFormat === FORMATS.OPENAI;
     // #7364: Z.ai and GLM Coding default to Claude Messages. Surface the per-model
     // OpenAI override so DefaultExecutor.buildUrl() can select the compatible endpoint.
     case "zai":
@@ -221,7 +225,7 @@ export function resolveExecutionCredentials(opts: {
     providerSpecificData.disableStreamOptions = true;
   }
 
-  if (shouldSurfaceRequestTargetFormat(provider, targetFormat)) {
+  if (shouldSurfaceRequestTargetFormat(provider, targetFormat, modelInfo?.targetFormat)) {
     providerSpecificData.targetFormat = targetFormat;
   }
 

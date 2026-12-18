@@ -43,7 +43,7 @@ export function resolveChatCoreTargetFormat(opts: {
     nativeOpenAICompatibleResponsesPassthrough = false,
   } = opts;
   const alias = PROVIDER_ID_TO_ALIAS[provider] || provider;
-  const modelTargetFormat = getModelTargetFormat(alias, resolvedModel);
+  const modelTargetFormat = getModelTargetFormat(alias, resolvedModel, customModelTargetFormat);
   const explicitConnectionTargetFormat = (
     providerSpecificData as { targetFormat?: unknown } | null | undefined
   )?.targetFormat;

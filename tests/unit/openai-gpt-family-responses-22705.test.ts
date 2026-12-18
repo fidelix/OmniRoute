@@ -186,3 +186,13 @@ test("#22705 gpt-5.5 without an override stays on /v1/chat/completions", async (
   assert.match(url, /\/v1\/chat\/completions$/);
   assert.ok(Array.isArray(body.messages));
 });
+
+test("#22705 an explicit Chat override wins over an inferred GPT family format", async () => {
+  const { url, body } = await invoke({
+    model: "gpt-6-custom-22705",
+    modelInfoExtra: { targetFormat: "openai" },
+  });
+  assert.match(url, /\/v1\/chat\/completions$/);
+  assert.ok(Array.isArray(body.messages));
+  assert.equal(body.input, undefined);
+});
