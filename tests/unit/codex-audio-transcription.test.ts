@@ -59,7 +59,7 @@ function mockFfmpeg(t: TestContext, { stall = false } = {}) {
   return { spawn, started: started.promise, killed: killed.promise };
 }
 
-test("Codex OAuth transcription uploads only a mono 24 kHz PCM16 WAV", async (t) => {
+test("Codex accepts Paseo hints but uploads only a mono 16 kHz PCM16 WAV", async (t) => {
   mockFfmpeg(t);
   const fetch = t.mock.method(globalThis, "fetch", async (input, init) => {
     assert.equal(String(input), "https://chatgpt.com/backend-api/transcribe");
@@ -84,7 +84,10 @@ test("Codex OAuth transcription uploads only a mono 24 kHz PCM16 WAV", async (t)
     return Response.json({ text: "Olá" });
   });
 
-  const response = await handleAudioTranscription({ formData: transcriptionForm(), credentials });
+  const formData = transcriptionForm();
+  formData.set("language", "pt");
+  formData.set("prompt", "Transcribe only what the speaker says.");
+  const response = await handleAudioTranscription({ formData, credentials });
   const body = await response.json();
   assert.equal(response.status, 200, JSON.stringify(body));
   assert.deepEqual(body, { text: "Olá" });
@@ -97,10 +100,13 @@ test("Codex requires explicit bridge selection and rejects unsupported transcrip
   assert.equal(await selectAudioBridgeModel("auto", hasCodex), null);
   assert.equal(await selectAudioBridgeModel("codex/transcribe", hasCodex), "codex/transcribe");
   const { spawn } = mockFfmpeg(t);
-  const withLanguage = transcriptionForm();
-  withLanguage.set("language", "pt");
+  const withTemperature = transcriptionForm();
+  withTemperature.set("temperature", "0");
+  const withFileHint = transcriptionForm();
+  withFileHint.set("prompt", new File(["not a hint"], "extra.txt"));
   const forms = [
-    withLanguage,
+    withTemperature,
+    withFileHint,
     transcriptionForm("cx/transcribe", "srt"),
     transcriptionForm("codex/gpt-5"),
   ];

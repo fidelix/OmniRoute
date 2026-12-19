@@ -28,6 +28,8 @@ const MAX_CONCURRENT_TRANSCRIPTIONS = 2;
 const REQUEST_TIMEOUT_MS = 60_000;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const ALLOWED_FIELDS = new Set(["file", "model", "response_format"]);
+// Paseo sends OpenAI hints even in auto mode. Codex receives only the WAV, never the hints.
+const IGNORED_TEXT_HINTS = new Set(["language", "prompt"]);
 const responseFormat = z.enum(["json", "text"]);
 const transcriptEnvelope = z.object({ text: z.string() });
 const RESPONSE_HEADERS = { ...CORS_HEADERS, "Cache-Control": "no-store" };
@@ -38,10 +40,14 @@ function validateForm(formData: FormData, modelId: string | null) {
     throw new CodexTranscriptionError(400, "Use model cx/transcribe for Codex transcription");
   }
   const parsed = responseFormat.safeParse(formData.get("response_format") ?? "json");
-  if (!parsed.success || [...formData.keys()].some((key) => !ALLOWED_FIELDS.has(key))) {
+  const unsupported = [...formData.entries()].some(
+    ([key, value]) =>
+      !ALLOWED_FIELDS.has(key) && !(IGNORED_TEXT_HINTS.has(key) && typeof value === "string")
+  );
+  if (!parsed.success || unsupported) {
     throw new CodexTranscriptionError(
       400,
-      "Codex transcription accepts only file, model and response_format (json or text)"
+      "Codex transcription accepts file, model and response_format (json or text); language and prompt are ignored text hints"
     );
   }
   const file = z.instanceof(File).safeParse(formData.get("file"));
