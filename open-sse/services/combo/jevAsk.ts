@@ -82,9 +82,7 @@ export function createJevAsk(args: {
     }
     try {
       const allowed = args.apiKeyAllowedConnections ?? null;
-      const apiKey = cleanApiKey(
-        await getProviderCredentials(TYPESAFE_PROVIDER_ID, null, allowed)
-      );
+      const apiKey = cleanApiKey(await getProviderCredentials(TYPESAFE_PROVIDER_ID, null, allowed));
       const instructions = jevInstructionsSchema.safeParse(args.instructions);
       const askArgs: AskArgs = {
         state,

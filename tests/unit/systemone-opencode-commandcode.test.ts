@@ -21,9 +21,7 @@ const {
   isCommandCodeJevModel,
   nativeSystemOnePricing,
 } = await import("../../open-sse/config/systemOneRegistry.ts");
-const { evaluateSystemOneChoice } = await import(
-  "../../open-sse/services/typesafe/systemOne.ts"
-);
+const { evaluateSystemOneChoice } = await import("../../open-sse/services/typesafe/systemOne.ts");
 const core = await import("../../src/lib/db/core.ts");
 const providersDb = await import("../../src/lib/db/providers.ts");
 const { createJevAsk } = await import("../../open-sse/services/combo/jevAsk.ts");
@@ -173,7 +171,11 @@ test("jev ask falls back keyless OpenCode -> CommandCode when no TypeSafe key ex
       });
       assert.equal(result.ok, true);
       assert.deepEqual(calls, [
-        { url: "https://opencode.ai/zen/v1/systemone", authorization: null, model: "jev-1.13-free" },
+        {
+          url: "https://opencode.ai/zen/v1/systemone",
+          authorization: null,
+          model: "jev-1.13-free",
+        },
       ]);
     } finally {
       fetchMock.mock.restore();
@@ -191,7 +193,11 @@ test("jev ask falls back keyless OpenCode -> CommandCode when no TypeSafe key ex
       });
       assert.equal(result.ok, true);
       assert.deepEqual(calls, [
-        { url: "https://opencode.ai/zen/v1/systemone", authorization: null, model: "jev-1.13-free" },
+        {
+          url: "https://opencode.ai/zen/v1/systemone",
+          authorization: null,
+          model: "jev-1.13-free",
+        },
         {
           url: "https://api.commandcode.ai/provider/v1/systemone",
           authorization: "Bearer cc-jev-fallback-test",
