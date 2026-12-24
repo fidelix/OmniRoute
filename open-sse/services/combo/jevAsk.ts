@@ -4,12 +4,68 @@ import { isRegisteredFeatureFlagEnabled } from "../../utils/registeredFeatureFla
 import {
   evaluateSystemOneChoice,
   TYPESAFE_PROVIDER_ID,
+  type SystemOneChoiceResult,
   type SystemOneChoiceUnavailable,
 } from "../typesafe/systemOne.ts";
+import { COMMAND_CODE_SYSTEMONE_PROVIDER_ID } from "../../config/systemOneRegistry.ts";
 import type { ComboLogger } from "./types.ts";
 import type { JevAsk } from "./jevOrdering.ts";
 import { getProviderCredentials } from "./autoStrategy.ts";
 import { jevInstructionsSchema } from "./jevInstructions.ts";
+
+/**
+ * DBolt fork fallback chain (prod loopfix4, remade): when the operator has no
+ * TypeSafe key, ask Jev through the keyless OpenCode Free gateway first and
+ * fail over to the CommandCode Provider API. The free attempt only runs when
+ * the API key carries no connection allowlist — a key scoped to specific
+ * connections must not silently spend/route outside that scope.
+ */
+const OPENCODE_FREE_JEV_BASE_URL = "https://opencode.ai/zen";
+const OPENCODE_FREE_JEV_MODEL = "jev-1.13-free";
+const COMMAND_CODE_JEV_BASE_URL = "https://api.commandcode.ai/provider";
+const COMMAND_CODE_JEV_MODEL = "typesafe/jev";
+
+function cleanApiKey(credentials: unknown): string | null {
+  const apiKey = (credentials as { apiKey?: unknown } | null)?.apiKey;
+  return typeof apiKey === "string" && apiKey.trim().length > 0 ? apiKey : null;
+}
+
+type AskArgs = {
+  state: string;
+  criteria: Record<string, string | null>;
+  instructions?: string;
+  signal?: AbortSignal | null;
+};
+
+async function askViaFallbackChain(
+  allowed: string[] | null,
+  args: AskArgs
+): Promise<SystemOneChoiceResult> {
+  const commandCodeKey = cleanApiKey(
+    await getProviderCredentials(COMMAND_CODE_SYSTEMONE_PROVIDER_ID, null, allowed)
+  );
+  if (!commandCodeKey) {
+    // No fallback credential either: keep the native TypeSafe call shape so the
+    // caller reports missing_api_key exactly as before the fork.
+    return evaluateSystemOneChoice({ apiKey: null, ...args });
+  }
+  if (!allowed || allowed.length === 0) {
+    const free = await evaluateSystemOneChoice({
+      apiKey: null,
+      allowKeyless: true,
+      baseUrl: OPENCODE_FREE_JEV_BASE_URL,
+      model: OPENCODE_FREE_JEV_MODEL,
+      ...args,
+    });
+    if (free.ok) return free;
+  }
+  return evaluateSystemOneChoice({
+    apiKey: commandCodeKey,
+    baseUrl: COMMAND_CODE_JEV_BASE_URL,
+    model: COMMAND_CODE_JEV_MODEL,
+    ...args,
+  });
+}
 
 export function createJevAsk(args: {
   apiKeyAllowedConnections?: string[] | null;
@@ -25,23 +81,20 @@ export function createJevAsk(args: {
       return { ok: false, reason: "unavailable" };
     }
     try {
-      const credentials = await getProviderCredentials(
-        TYPESAFE_PROVIDER_ID,
-        null,
-        args.apiKeyAllowedConnections ?? null
+      const allowed = args.apiKeyAllowedConnections ?? null;
+      const apiKey = cleanApiKey(
+        await getProviderCredentials(TYPESAFE_PROVIDER_ID, null, allowed)
       );
-      const apiKey =
-        credentials && typeof (credentials as { apiKey?: unknown }).apiKey === "string"
-          ? (credentials as { apiKey: string }).apiKey
-          : null;
       const instructions = jevInstructionsSchema.safeParse(args.instructions);
-      const result = await evaluateSystemOneChoice({
-        apiKey,
+      const askArgs: AskArgs = {
         state,
         criteria,
         instructions: instructions.success ? instructions.data : undefined,
         signal: args.signal,
-      });
+      };
+      const result = apiKey
+        ? await evaluateSystemOneChoice({ apiKey, ...askArgs })
+        : await askViaFallbackChain(allowed, askArgs);
       if (result.ok) {
         return {
           ok: true,

@@ -8,7 +8,11 @@
  * OpenRouter-hosted decisions models, `cloudflare-ai/<jev|clef|clef-flash>` (or
  * `cf/`) for Cloudflare Workers AI. GET lists decisions-capable models.
  *
- * Not a chat endpoint — decisions models never join chat pickers or combos.
+ * Fill-first/priority combos can fail over across System One backends, including
+ * keyless OpenCode Free, OpenCode Go, CommandCode Jev and Gemini Decision 1.
+ * Gemini uses `input` upstream; callers still send `state` to this route.
+ *
+ * Not a chat endpoint.
  */
 
 import { createSystemOneRouteHandlers } from "@/app/api/v1/_shared/systemOneRoute";

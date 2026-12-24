@@ -1,0 +1,16 @@
+{
+  "name": "decisions",
+  "strategy": "fill-first",
+  "models": [
+    { "kind": "model", "model": "opencode-systemone/jev-1.13-free" },
+    { "kind": "model", "model": "opencode-go/jev-1.14" },
+    { "kind": "model", "model": "command-code/typesafe/jev" },
+    { "kind": "model", "model": "gemini/gemini-decision-1" }
+  ],
+  "config": {
+    "disableSessionStickiness": true,
+    "maxRetries": 0,
+    "targetTimeoutMs": 1800,
+    "comboTimeoutMs": 8000
+  }
+}

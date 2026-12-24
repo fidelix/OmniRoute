@@ -17,6 +17,22 @@ export const NOAUTH_PROVIDERS = {
     authHint:
       "Authorize the official Rosebud CLI on this server. Each connection has isolated credentials.",
   },
+  // OpenCode Free Jev decisions gateway (DBolt fork): keyless, served only by
+  // POST /v1/systemone. No connection row exists for this provider.
+  "opencode-systemone": {
+    id: "opencode-systemone",
+    alias: "opencode-systemone",
+    name: "OpenCode Jev Free",
+    icon: "opencode",
+    color: "#6366f1",
+    textIcon: "JF",
+    website: "https://opencode.ai",
+    noAuth: true,
+    hasFree: true,
+    serviceKinds: [],
+    freeNote: "Free Jev 1.13. No API key and no OpenCode Go subscription.",
+    authHint: "No credentials. Serve Jev decisions through POST /v1/systemone.",
+  },
   "devin-cli-agentic": {
     id: "devin-cli-agentic",
     alias: "dva",

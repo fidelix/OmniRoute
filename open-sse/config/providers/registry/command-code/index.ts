@@ -37,6 +37,20 @@ export const command_codeProvider: RegistryEntry = {
   // and the live `/provider/v1/models?view=client` `inputModalities` field (the
   // default `/provider/v1/models` view omits it) (#22620).
   models: [
+    // Jev decisions via the CommandCode Provider API (DBolt fork): served by
+    // POST /v1/systemone, never chat completions. See systemOneRegistry.
+    {
+      id: "typesafe/jev",
+      name: "Jev (CommandCode)",
+      targetFormat: "systemone",
+      contextLength: 32000,
+    },
+    {
+      id: "typesafe/jev-1.14.0",
+      name: "Jev 1.14.0 (CommandCode)",
+      targetFormat: "systemone",
+      contextLength: 32000,
+    },
     {
       id: "claude-opus-4-7",
       name: "Claude Opus 4.7 (CC)",
@@ -199,6 +213,16 @@ export const command_codeProvider: RegistryEntry = {
       supportsVision: false,
       contextLength: 200000,
       maxOutputTokens: 32768,
+    },
+    {
+      id: "minimax/minimax-m4",
+      name: "MiniMax M4 (CC)",
+      supportsReasoning: true,
+      supportedThinkingEfforts: COMMAND_CODE_REASONING_EFFORTS,
+      supportsVision: true,
+      supportsVideo: true,
+      contextLength: 1000000,
+      maxOutputTokens: 262144,
     },
     {
       id: "MiniMaxAI/MiniMax-M2.7",

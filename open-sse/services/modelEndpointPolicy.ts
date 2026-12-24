@@ -9,7 +9,10 @@
 
 import { isDecisionsOnlyModel, isDecisionsOnlyProvider } from "../config/decisionsProviders.ts";
 import { MARTLLM_IMAGE_PROVIDER } from "../config/providers/registry/martllm/imageModels.ts";
-import { GEMINI_SYSTEMONE_PROVIDER_ID } from "../config/systemOneRegistry.ts";
+import {
+  GEMINI_SYSTEMONE_PROVIDER_ID,
+  isMixedProviderDecisionModel,
+} from "../config/systemOneRegistry.ts";
 
 export type ModelEndpointKind =
   "chat" | "image" | "video" | "embedding" | "rerank" | "non-chat" | "unknown";
@@ -145,7 +148,7 @@ export function getModelEndpointDecision(
   const providerId = provider?.trim().toLowerCase();
   // Decisions-only providers (TypeSafe Jev, #14498) are never chat models, even
   // when a stored row carries the synthetic `["chat"]` default.
-  if (isDecisionsOnlyProvider(provider)) {
+  if (isDecisionsOnlyProvider(provider) || isMixedProviderDecisionModel(providerId, modelId)) {
     return { kind: "non-chat", chatSelectable: false, reason: "provider-policy" };
   }
   if (

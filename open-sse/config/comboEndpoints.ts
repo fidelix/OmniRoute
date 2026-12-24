@@ -16,6 +16,7 @@ export const COMBO_ENDPOINTS = [
 ] as const;
 
 export type ComboEndpoint = (typeof COMBO_ENDPOINTS)[number];
+export type ComboDispatchEndpoint = ComboEndpoint | "decisions";
 
 export const COMBO_NON_CHAT_STRATEGIES = [
   "priority",

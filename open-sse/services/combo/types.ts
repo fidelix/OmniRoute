@@ -162,7 +162,7 @@ export type HandleComboChatOptions = {
   /** Some targets were dropped by their schedule, so a pinned model must still be a member. */
   hasScheduleExclusions?: boolean;
   /** Dispatch surface; filter incompatible candidates before scoring or credential selection. */
-  endpointCapability?: import("../../config/comboEndpoints.ts").ComboEndpoint;
+  endpointCapability?: import("../../config/comboEndpoints.ts").ComboDispatchEndpoint;
   /** #10681: optional opaque parent invocation id for the decision trace. */
   invocationId?: string;
   body: Record<string, unknown>;

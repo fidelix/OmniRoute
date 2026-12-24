@@ -18,7 +18,7 @@ import { createComboScheduleMatcher } from "./targetSchedule.ts";
 import { errorResponse } from "../../utils/error.ts";
 import type { ComboCollectionLike, ComboLike } from "./types.ts";
 import { MAX_COMBO_DEPTH_HARD_CAP } from "./comboPredicates.ts";
-import type { ComboEndpoint } from "../../config/comboEndpoints.ts";
+import type { ComboDispatchEndpoint as ComboEndpoint } from "../../config/comboEndpoints.ts";
 import {
   getComboModelString,
   normalizeComboStep,
@@ -43,7 +43,7 @@ export function comboForEndpoint(combo: ComboLike, endpoint: ComboEndpoint): Com
   // The top-level fields remain the canonical Chat plan for legacy clients and
   // partial updates. routes.chat is a persistence mirror, never a second source
   // of truth that can retain targets removed from the top-level plan.
-  if (endpoint === "chat") return combo;
+  if (endpoint === "chat" || endpoint === "decisions") return combo;
   const routes = isRecord(combo.routes) ? combo.routes : null;
   const route = routes && isRecord(routes[endpoint]) ? (routes[endpoint] as CapabilityRoute) : null;
   if (!route) return combo;

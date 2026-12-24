@@ -40,6 +40,14 @@ import {
   type GeminiDecisionEligibilityEntry,
 } from "./decisionsCatalog";
 import { getAllSystemOneModels } from "@omniroute/open-sse/config/systemOneRegistry.ts";
+import { isDecisionsOnlyProvider } from "@omniroute/open-sse/config/decisionsProviders.ts";
+import {
+  MIXED_PROVIDER_DECISION_MODELS,
+  OPENCODE_SYSTEMONE_MODEL,
+  OPENCODE_SYSTEMONE_PROVIDER_ID,
+  isMixedProviderDecisionModel,
+  resolveSystemOneTarget,
+} from "@omniroute/open-sse/config/systemOneRegistry.ts";
 import {
   getRegistryModelThinkingEfforts,
   getRegistryThinkingEfforts,
@@ -1208,7 +1216,23 @@ async function prepareCatalogBuild(
     );
     if (visibleTargets.length === 0) continue;
 
-    const comboMetadata = buildComboCatalogMetadata(combo, visibleTargets);
+    // A System One passthrough (e.g. openrouter/*) alone is not evidence
+    // that an operator's combo is decisions-only.
+    const isDecisionsCombo =
+      (combo.strategy == null ||
+        combo.strategy === "fill-first" ||
+        combo.strategy === "priority") &&
+      visibleTargets.every(({ modelStr }) => {
+        const target = modelStr && resolveSystemOneTarget(modelStr);
+        return (
+          target &&
+          (isDecisionsOnlyProvider(target.provider) ||
+            isMixedProviderDecisionModel(target.provider, target.upstreamModel))
+        );
+      });
+    const comboMetadata = isDecisionsCombo
+      ? { type: "decisions", api_format: "systemone", supported_endpoints: ["decisions"] }
+      : buildComboCatalogMetadata(combo, visibleTargets);
 
     savedComboNames.add(combo.name);
     // #13670 follow-up: advertise the combo's own description. Claude Code's
@@ -2028,6 +2052,50 @@ async function prepareCatalogBuild(
     shouldHidePaid,
     shouldHideByExposure,
   });
+  // The free OpenCode gateway is keyless (noauth fast-path in providerSupportsModel).
+  const { id: freeJevModel, name: freeJevModelName } = OPENCODE_SYSTEMONE_MODEL;
+  const freeJevProvider = OPENCODE_SYSTEMONE_PROVIDER_ID;
+  if (
+    providerSupportsModel(freeJevProvider, freeJevModel) &&
+    !isModelHiddenBulk(freeJevProvider, freeJevModel, null, "decisions") &&
+    !shouldHidePaid(freeJevProvider, freeJevModel) &&
+    !shouldHideByExposure(freeJevProvider, freeJevModel)
+  ) {
+    models.push({
+      id: `${freeJevProvider}/${freeJevModel}`,
+      object: "model",
+      created: timestamp,
+      owned_by: freeJevProvider,
+      root: freeJevModel,
+      name: freeJevModelName,
+      type: "decisions",
+      api_format: "systemone",
+      supported_endpoints: ["decisions"],
+    });
+  }
+
+  // These specialty models are not in the mixed-use providers' chat lists.
+  for (const { provider, upstreamModel, name } of MIXED_PROVIDER_DECISION_MODELS) {
+    if (
+      !isProviderActive(provider) ||
+      !providerSupportsModel(provider, upstreamModel) ||
+      isModelHiddenBulk(provider, upstreamModel, null, "decisions") ||
+      shouldHidePaid(provider, upstreamModel) ||
+      shouldHideByExposure(provider, upstreamModel)
+    )
+      continue;
+    models.push({
+      id: `${provider}/${upstreamModel}`,
+      object: "model",
+      created: timestamp,
+      owned_by: provider,
+      root: upstreamModel,
+      name,
+      type: "decisions",
+      api_format: "systemone",
+      supported_endpoints: ["decisions"],
+    });
+  }
 
   // Add custom models (user-defined)
   try {
